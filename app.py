@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 app.py — Главный модуль приложения «Сметчик PRO» (PyQt6).
 Графический интерфейс: два таба — «Составление сметы» и «Справочник».
@@ -7,10 +7,7 @@ app.py — Главный модуль приложения «Сметчик PRO
 import os
 import sys
 import json
-import math
 from datetime import datetime
-
-import pandas as pd
 
 
 from PyQt6.QtWidgets import (
@@ -20,8 +17,8 @@ from PyQt6.QtWidgets import (
     QFormLayout, QHeaderView, QDoubleSpinBox, QMenu,
     QAbstractItemView, QInputDialog, QTableView, QProgressBar,
 )
-from PyQt6.QtCore import Qt, QAbstractTableModel, QModelIndex, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut, QColor
+from PyQt6.QtCore import Qt, QModelIndex, QTimer, QByteArray
+from PyQt6.QtGui import QAction, QFont, QIcon, QKeySequence, QColor
 
 from smeta_core import (
     build_work_block, rebuild_smeta, resync_smeta_with_db, compute_grand_totals,
@@ -32,45 +29,19 @@ from smeta_core import (
 )
 from split_form import read_split_form, export_split_prices_to_excel, KIND_MATERIAL, KIND_MACHINE
 from db_manager import DatabaseManager
+from app_logging import setup_logging, get_logger
+from constants import (
+    APP_NAME, APP_VERSION, APP_TITLE, DRAFT_FILE, WINDOW_SIZE,
+    FONT_FAMILY, FONT_SIZE, TABLE_ROW_HEIGHT,
+    COL_NUM, COL_NAME, COL_UNIT, COL_NORM1, COL_VOL1, COL_PRICE1,
+    COL_COST1, COL_NORM2, COL_VOL2, COL_PRICE2, COL_COST2,
+    EDITABLE_WORK, EDITABLE_MAT, COLUMN_WIDTHS_FILE, SETTINGS_FILE,
+    SPLIT_DEFAULT_WIDTHS,
+)
+from widgets import SplitPriceTableModel, SplitFormLoadThread
+from dialogs import NewDatabaseDialog, SettingsDialog, SectionDialog
 
-# ---------------------------------------------------------------------------
-# Константы
-# ---------------------------------------------------------------------------
-# Название и версия приложения. Единственное место, где задаётся номер версии:
-# заголовок окна, диалог «О программе» и другие надписи берут значения отсюда.
-APP_NAME = "Сметчик PRO"
-APP_VERSION = "5.4.4"
-APP_TITLE = f"{APP_NAME} {APP_VERSION}"
-
-DRAFT_FILE = "smeta_draft.json"
-WINDOW_SIZE = (1500, 900)
-FONT_FAMILY = "Segoe UI"
-FONT_SIZE = 10
-TABLE_ROW_HEIGHT = 28
-
-# Индексы колонок
-COL_NUM = 0
-COL_NAME = 1
-COL_UNIT = 2
-COL_NORM1 = 3
-COL_VOL1 = 4
-COL_PRICE1 = 5
-COL_COST1 = 6
-COL_NORM2 = 7
-COL_VOL2 = 8
-COL_PRICE2 = 9
-COL_COST2 = 10
-
-EDITABLE_WORK = {COL_NORM1, COL_VOL1, COL_PRICE1, COL_NORM2, COL_VOL2, COL_PRICE2}
-EDITABLE_MAT = {COL_NORM1, COL_PRICE1, COL_NORM2, COL_PRICE2}
-
-# Файл для сохранения ширин колонок
-COLUMN_WIDTHS_FILE = "column_widths.json"
-SETTINGS_FILE = "settings.json"
-
-# Ширины колонок таблицы сплит-формы по умолчанию (порядок = SplitPriceTableModel.SPLIT_COLUMNS)
-SPLIT_DEFAULT_WIDTHS = [150, 520, 70, 130, 140, 150, 90, 300]
-
+logger = get_logger("app")
 
 
 def _cell(value, right_align=False):
@@ -87,487 +58,6 @@ def _cell(value, right_align=False):
     if right_align:
         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     return item
-
-
-# ===========================================================================
-# Модель QAbstractTableModel для QTableView (сплит-форма, 47k+ строк)
-# ===========================================================================
-class SplitPriceTableModel(QAbstractTableModel):
-    """Табличная модель для справочника цен из сплит-формы.
-
-    Поддерживает 8 колонок: code, name, unit, price_no_vat, price_vat,
-    kind, group_code, group_name. Данные хранятся во внутреннем DataFrame,
-    сортировка по клику на заголовок выполняется над pandas (sort()), поэтому
-    цены сравниваются как числа, а порядок сохраняется при смене фильтра.
-
-    Сортировка на уровне модели, а не QSortFilterProxyModel, выбрана
-    намеренно: прокси на каждой сравнительной операции вызывает data(),
-    что на 47 тысячах строк занимает десятки секунд вместо миллисекунд.
-    """
-
-    SPLIT_COLUMNS = ['code', 'name', 'unit', 'price_no_vat', 'price_vat',
-                     'kind', 'group_code', 'group_name']
-    HEADERS = ['Код', 'Наименование', 'Ед. изм.', 'Цена без НДС',
-               'Цена с НДС 22%', 'Тип', 'Группа', 'Наименование группы']
-    # Колонки, которые сортируются как числа (group_code хранится текстом)
-    NUMERIC_COLUMNS = {'price_no_vat', 'price_vat', 'group_code'}
-
-    def __init__(self):
-        """Создаёт пустую модель."""
-        super().__init__()
-        self._all = None      # отфильтрованные данные без сортировки
-        self._data = None     # отображаемые данные (с учётом сортировки)
-        self._sort_col = -1   # -1 — сортировка не применена
-        self._sort_order = Qt.SortOrder.AscendingOrder
-        self._sorting = False  # защита от рекурсии при сбросе модели внутри sort()
-
-    def set_data(self, df):
-        """Полностью заменяет данные модели и применяет активную сортировку.
-
-        Args:
-            df (pd.DataFrame): данные для отображения. Лишние колонки отбрасываются,
-                порядок приводится к SPLIT_COLUMNS.
-        """
-        self.beginResetModel()
-        if df is None or len(df) == 0:
-            self._all = None
-            self._data = None
-        else:
-            cols = [c for c in self.SPLIT_COLUMNS if c in df.columns]
-            self._all = df[cols].reset_index(drop=True)
-            self._data = self._sorted(self._all)
-        self.endResetModel()
-
-    def _sorted(self, df):
-        """Возвращает DataFrame с применённой текущей сортировкой.
-
-        Args:
-            df (pd.DataFrame): исходные (отфильтрованные) данные.
-
-        Returns:
-            pd.DataFrame: отсортированные данные; без активной сортировки — исходные.
-        """
-        if self._sort_col < 0 or self._sort_col >= len(self.SPLIT_COLUMNS) or df.empty:
-            return df
-        col = self.SPLIT_COLUMNS[self._sort_col]
-        if col not in df.columns:
-            return df
-        ascending = (self._sort_order == Qt.SortOrder.AscendingOrder)
-        if col in self.NUMERIC_COLUMNS:
-            key = pd.to_numeric(df[col], errors='coerce')
-        else:
-            key = df[col].astype(str).str.lower()
-        # mergesort — устойчивая сортировка: равные значения сохраняют порядок файла
-        order = key.sort_values(ascending=ascending, kind='mergesort', na_position='last').index
-        return df.loc[order]
-
-    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
-        """Сортирует модель по колонке — вызывается QTableView по клику на заголовок.
-
-        Args:
-            column (int): номер колонки модели.
-            order (Qt.SortOrder): направление сортировки.
-        """
-        if self._sorting:
-            return
-        if column < 0 or column >= len(self.SPLIT_COLUMNS):
-            return
-        self._sort_col = column
-        self._sort_order = order
-        if self._all is None or self._all.empty:
-            return
-        self._sorting = True
-        try:
-            self.beginResetModel()
-            self._data = self._sorted(self._all)
-            self.endResetModel()
-        finally:
-            self._sorting = False
-
-    def clear_sort(self):
-        """Сбрасывает сортировку — данные отображаются в исходном порядке файла."""
-        self._sort_col = -1
-        self._sort_order = Qt.SortOrder.AscendingOrder
-        if self._all is not None:
-            self.beginResetModel()
-            self._data = self._all
-            self.endResetModel()
-
-    def rowCount(self, parent=QModelIndex()):
-        """Возвращает количество строк."""
-        if self._data is None:
-            return 0
-        return len(self._data)
-
-    def columnCount(self, parent=QModelIndex()):
-        """Возвращает количество колонок."""
-        return len(self.SPLIT_COLUMNS)
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        """Возвращает значение ячейки.
-
-        Args:
-            index (QModelIndex): индекс ячейки.
-            role: роль данных.
-
-        Returns:
-            Значение ячейки при DisplayRole, иначе None.
-        """
-        if not index.isValid() or self._data is None:
-            return None
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-        row = index.row()
-        col = index.column()
-        if row < 0 or row >= len(self._data) or col >= len(self._data.columns):
-            return None
-        val = self._data.iloc[row, col]
-        if isinstance(val, float):
-            if math.isnan(val):
-                return ""
-            return f"{val:.2f}"
-        return str(val) if val is not None else ""
-
-    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
-        """Возвращает заголовки колонок и номера строк."""
-        if role == Qt.ItemDataRole.DisplayRole:
-            if orientation == Qt.Orientation.Horizontal:
-                return self.HEADERS[section]
-            return str(section + 1)
-        return None
-
-    def flags(self, index):
-        """Возвращает флаги ячеек (только Selectable, не редактируемая)."""
-        if not index.isValid():
-            return Qt.ItemFlag.NoItemFlags
-        return Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
-
-    def record_at(self, row: int):
-        """Возвращает словарь-запись отображённой строки модели.
-
-        Args:
-            row (int): номер строки в представлении (с учётом сортировки).
-
-        Returns:
-            dict | None: запись или None, если строка вне диапазона.
-        """
-        if self._data is None or row < 0 or row >= len(self._data):
-            return None
-        return self._data.iloc[row].to_dict()
-
-
-# ===========================================================================
-# Потоки для загрузки сплит-формы
-# ===========================================================================
-class SplitFormLoadThread(QThread):
-    """Поток чтения сплит-формы без блокировки интерфейса.
-
-    Сигналы:
-        ready: отправляется когда чтение завершено.
-        error: отправляется при ошибке.
-        progress: отправляется каждые PROGRESS_STEP строк.
-    """
-
-    PROGRESS_STEP = 2000
-    ready = pyqtSignal(list, dict)
-    error = pyqtSignal(str)
-    progress = pyqtSignal(int, int)
-
-    def __init__(self, path: str):
-        """Создаёт поток для чтения файла.
-
-        Args:
-            path (str): путь к файлу .xlsx.
-        """
-        super().__init__()
-        self.path = path
-        self._cancelled = False
-
-    def run(self):
-        """Выполняет чтение сплит-формы."""
-        def progress_fn(processed, total):
-            if self._cancelled:
-                return False
-            self.progress.emit(processed, total)
-            return True
-
-        try:
-            records, stats = read_split_form(self.path, progress_fn)
-            if self._cancelled:
-                stats['cancelled'] = True
-            self.ready.emit(records, stats)
-        except Exception as e:
-            self.error.emit(str(e))
-
-    def cancel(self):
-        """Прерывает чтение."""
-        self._cancelled = True
-
-
-# ---------------------------------------------------------------------------
-# Диалог создания новой базы
-# ---------------------------------------------------------------------------
-class NewDatabaseDialog(QDialog):
-    """Диалог создания новой базы данных или выбора существующей."""
-
-    def __init__(self, parent=None):
-        """Строит диалог с полями папки и имени новой базы данных.
-
-        Args:
-            parent: Родительское виджет (окно приложения) или None.
-        """
-        super().__init__(parent)
-        self.setWindowTitle("Новая база данных")
-        self.setFixedSize(500, 300)
-
-        layout = QVBoxLayout()
-
-        # Выбор папки
-        form = QFormLayout()
-        self.folder_edit = QLineEdit()
-        self.folder_edit.setText(os.path.join(os.getcwd(), "db"))
-        self.folder_edit.setPlaceholderText("Папка для базы данных")
-
-        self.name_edit = QLineEdit()
-        self.name_edit.setText("smeta_db")
-        self.name_edit.setPlaceholderText("Имя базы (без расширения)")
-
-        btn_browse = QPushButton("...")
-        btn_browse.clicked.connect(self._browse_folder)
-
-        folder_row = QHBoxLayout()
-        folder_row.addWidget(self.folder_edit)
-        folder_row.addWidget(btn_browse)
-
-        form.addRow("Папка базы данных:", folder_row)
-        form.addRow("Имя базы данных:", self.name_edit)
-        layout.addLayout(form)
-
-        # Описание
-        desc = QLabel(
-            "Создаёт новую пустую базу данных SQLite в указанной папке.\n"
-            "Все существующие данные в этой папке будут сохранены в резервную копию."
-        )
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #666; font-size: 10pt;")
-        layout.addWidget(desc)
-
-        # Кнопки
-        btn_row = QHBoxLayout()
-        btn_create = QPushButton("Создать базу")
-        btn_create.setDefault(True)
-        btn_cancel = QPushButton("Отмена")
-
-        btn_create.clicked.connect(self.accept)
-        btn_cancel.clicked.connect(self.reject)
-
-        btn_row.addStretch()
-        btn_row.addWidget(btn_create)
-        btn_row.addWidget(btn_cancel)
-        layout.addLayout(btn_row)
-
-        self.setLayout(layout)
-
-    def _browse_folder(self):
-        """Открывает диалог выбора папки и подставляет путь в поле папки."""
-        d = QFileDialog.getExistingDirectory(self, "Выберите папку")
-        if d:
-            self.folder_edit.setText(d)
-
-    def get_values(self):
-        """Возвращает параметры новой базы, введённые пользователем.
-
-        Returns:
-            tuple[str, str]: (путь к папке базы, имя базы без расширения).
-        """
-        return (
-            self.folder_edit.text().strip(),
-            self.name_edit.text().strip(),
-        )
-
-
-# ---------------------------------------------------------------------------
-# Диалог настроек
-# ---------------------------------------------------------------------------
-class SettingsDialog(QDialog):
-    """Диалог настроек приложения."""
-
-    def __init__(self, parent=None):
-        """Строит диалог настроек: папки базы/экспорта и коэффициент В1 от В2.
-
-        Args:
-            parent: Родительское виджет (окно приложения) или None.
-        """
-        super().__init__(parent)
-        self.setWindowTitle("Настройки")
-        self.setFixedSize(450, 280)
-
-        folder_w = QLineEdit()
-        export_w = QLineEdit()
-        koeff_w = QDoubleSpinBox()
-        koeff_w.setRange(0.1, 3.0)
-        koeff_w.setDecimals(3)
-        koeff_w.setValue(1.0)
-
-        btn_browse_folder = QPushButton("...")
-        btn_browse_export = QPushButton("...")
-
-        def on_browse_folder():
-            """Выбирает папку базы данных через диалог и подставляет её в поле."""
-            d = QFileDialog.getExistingDirectory(self, "Папка базы данных")
-            if d:
-                folder_w.setText(d)
-
-        def on_browse_export():
-            """Выбирает папку экспорта смет через диалог и подставляет её в поле."""
-            d = QFileDialog.getExistingDirectory(self, "Папка экспорта смет")
-            if d:
-                export_w.setText(d)
-
-        btn_browse_folder.clicked.connect(on_browse_folder)
-        btn_browse_export.clicked.connect(on_browse_export)
-
-        row_folder = QHBoxLayout()
-        row_folder.addWidget(QLabel("Папка базы данных:"))
-        row_folder.addWidget(folder_w)
-        row_folder.addWidget(btn_browse_folder)
-
-        row_export = QHBoxLayout()
-        row_export.addWidget(QLabel("Папка экспорта:"))
-        row_export.addWidget(export_w)
-        row_export.addWidget(btn_browse_export)
-
-        row_koeff = QHBoxLayout()
-        row_koeff.addWidget(QLabel("Коэффициент В1 от В2:"))
-        row_koeff.addWidget(koeff_w)
-
-        btn_save = QPushButton("Сохранить")
-        btn_cancel = QPushButton("Отмена")
-        btn_save.setDefault(True)
-        btn_save.clicked.connect(self.accept)
-        btn_cancel.clicked.connect(self.reject)
-
-        row_btn = QHBoxLayout()
-        row_btn.addWidget(btn_save)
-        row_btn.addWidget(btn_cancel)
-
-        layout = QVBoxLayout()
-        layout.addLayout(row_folder)
-        layout.addLayout(row_export)
-        layout.addLayout(row_koeff)
-        layout.addStretch()
-        layout.addLayout(row_btn)
-        self.setLayout(layout)
-
-        self.folder_edit = folder_w
-        self.export_edit = export_w
-        self.koeff_spin = koeff_w
-
-    def get_values(self):
-        """Возвращает настройки, выбранные пользователем.
-
-        Returns:
-            tuple[str, str, float]: (папка базы данных, папка экспорта,
-            коэффициент цены варианта 1 относительно варианта 2).
-        """
-        return (
-            self.folder_edit.text().strip(),
-            self.export_edit.text().strip(),
-            self.koeff_spin.value(),
-        )
-
-
-# ---------------------------------------------------------------------------
-# Диалог управления разделами
-# ---------------------------------------------------------------------------
-class SectionDialog(QDialog):
-    """Диалог для управления разделами сметы."""
-
-    def __init__(self, sections, parent=None):
-        """Строит диалог со списком разделов и полем добавления нового.
-
-        Args:
-            sections (list[str]): Текущий список названий разделов сметы.
-                Копируется, исходный список диалогом не изменяется.
-            parent: Родительское виджет (окно приложения) или None.
-        """
-        super().__init__(parent)
-        self.setWindowTitle("Разделы сметы")
-        self.setMinimumSize(400, 300)
-        self.sections = list(sections)
-
-        layout = QVBoxLayout()
-
-        form = QFormLayout()
-        self.name_edit = QLineEdit()
-        self.name_edit.setPlaceholderText("Название нового раздела")
-        form.addRow("Название:", self.name_edit)
-
-        btn_add = QPushButton("Добавить раздел")
-        btn_add.clicked.connect(self._add_section)
-        form.addRow("", btn_add)
-        layout.addLayout(form)
-
-        self.list_widget = QTableWidget()
-        self.list_widget.setColumnCount(2)
-        self.list_widget.setHorizontalHeaderLabels(["№", "Название"])
-        self.list_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.list_widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._refresh_list()
-        layout.addWidget(self.list_widget)
-
-        btn_remove = QPushButton("Удалить выбранный")
-        btn_remove.clicked.connect(self._remove_selected)
-        btn_ok = QPushButton("OK")
-        btn_cancel = QPushButton("Отмена")
-        btn_ok.setDefault(True)
-
-        row_btn = QHBoxLayout()
-        row_btn.addWidget(btn_remove)
-        row_btn.addStretch()
-        row_btn.addWidget(btn_cancel)
-        row_btn.addWidget(btn_ok)
-        layout.addLayout(row_btn)
-
-        btn_ok.clicked.connect(self.accept)
-        btn_cancel.clicked.connect(self.reject)
-        self.setLayout(layout)
-
-    def _refresh_list(self):
-        """Перезаполняет таблицу разделов текущим содержимым self.sections."""
-        self.list_widget.setRowCount(len(self.sections))
-        for i, sec in enumerate(self.sections):
-            self.list_widget.setItem(i, 0, QTableWidgetItem(str(i + 1)))
-            self.list_widget.setItem(i, 1, QTableWidgetItem(sec))
-
-    def _add_section(self):
-        """Добавляет раздел из поля ввода; дубликаты отклоняются с предупреждением."""
-        name = self.name_edit.text().strip()
-        if not name:
-            return
-        if name in self.sections:
-            QMessageBox.warning(self, "Ошибка", "Раздел уже существует.")
-            return
-        self.sections.append(name)
-        self.name_edit.clear()
-        self._refresh_list()
-
-    def _remove_selected(self):
-        """Удаляет раздел, выделенный в таблице (если выделение есть)."""
-        rows = self.list_widget.selectionModel().selectedRows()
-        if not rows:
-            return
-        self.sections.pop(rows[0].row())
-        self._refresh_list()
-
-    def get_sections(self):
-        """Возвращает список разделов после работы диалога.
-
-        Returns:
-            list[str]: Названия разделов в порядке их следования в смете.
-        """
-        return self.sections
 
 
 # ---------------------------------------------------------------------------
@@ -619,10 +109,17 @@ class SmetaMainWindow(QMainWindow):
         self._startup_draft_path = None
         self._startup_draft_snapshot = None  # байты файла черновика на старте (None — файла не было)
 
-
-        # Undo-стек (простой список состояний)
+        # Undo-стек (ограниченный размер)
         self._undo_stack = []
         self._redo_stack = []
+        self._MAX_UNDO = 50
+
+        # Дебаунс автосохранения черновика: частые изменения не пишут файл
+        # на каждый чих — запись выполняется не чаще, чем раз в _DRAFT_DEBOUNCE_MS.
+        self._DRAFT_DEBOUNCE_MS = 800
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.timeout.connect(self._save_draft_now)
 
         # Копируемые значения
         self.copied_value = None
@@ -639,7 +136,7 @@ class SmetaMainWindow(QMainWindow):
         self._create_menu()
 
         # --- Загружаем геометрию окна ДО создания центрального виджета ---
-        self._load_window_geometry()
+        self._has_saved_geometry = self._load_window_geometry()
 
         # --- Центральный виджет ---
         central = QWidget()
@@ -690,8 +187,8 @@ class SmetaMainWindow(QMainWindow):
         main_layout.addWidget(bottom_widget)
 
         # --- Горячие клавиши ---
-        QShortcut(QKeySequence("Ctrl+Z"), self, self._undo)
-        QShortcut(QKeySequence("Ctrl+Y"), self, self._redo)
+        # Ctrl+Z и Ctrl+Y уже заданы в меню (_create_menu),
+        # дублирующий QShortcut вызывал бы _undo/_redo дважды за нажатие.
 
         # --- Загружаем черновик ---
         self._load_draft()
@@ -724,7 +221,7 @@ class SmetaMainWindow(QMainWindow):
         """Создаёт строку меню и связывает пункты с действиями окна.
 
         Формирует меню «Файл» (черновик, экспорт/импорт Excel, настройки,
-        выход), «Правка» (отмена/повтор, добавление работы и раздела, справка)
+        выход), «Правка» (отмена/повтор, добавление работы и раздела)
         и «Справка» (о программе). Горячие клавиши задаются прямо здесь.
         """
         menubar = self.menuBar()
@@ -733,7 +230,7 @@ class SmetaMainWindow(QMainWindow):
 
         act = QAction("💾 &Сохранить черновик", self)
         act.setShortcut(QKeySequence("Ctrl+S"))
-        act.triggered.connect(self._save_draft)
+        act.triggered.connect(self._save_draft_now)
         file_menu.addAction(act)
 
         act = QAction("📤 &Экспорт в Excel", self)
@@ -782,12 +279,6 @@ class SmetaMainWindow(QMainWindow):
         act = QAction("Добавить &раздел", self)
         act.setShortcut(QKeySequence("Ctrl+D"))
         act.triggered.connect(self._show_section_dialog)
-        edit_menu.addAction(act)
-
-        edit_menu.addSeparator()
-
-        act = QAction("📖 &Справка", self)
-        act.triggered.connect(self._show_about)
         edit_menu.addAction(act)
 
         help_menu = menubar.addMenu("&Справка")
@@ -940,7 +431,7 @@ class SmetaMainWindow(QMainWindow):
 
         # Кнопки
         btn_row = QHBoxLayout()
-        btn_save = QPushButton("💾 Сохранить"); btn_save.clicked.connect(self._save_draft)
+        btn_save = QPushButton("💾 Сохранить"); btn_save.clicked.connect(self._save_draft_now)
         btn_export = QPushButton("📤 Экспорт Excel"); btn_export.clicked.connect(self._export_to_excel)
         btn_import = QPushButton("📥 Импорт Excel"); btn_import.clicked.connect(self._import_from_excel)
         btn_recalc = QPushButton("🔄 Пересчитать"); btn_recalc.clicked.connect(self._recalc_smeta)
@@ -1034,7 +525,7 @@ class SmetaMainWindow(QMainWindow):
             self.db_combo.addItems(names)
             self.db_combo.setCurrentText(self.db_name)
         except Exception:
-            pass
+            logger.exception("Не удалось обновить список баз данных")
         finally:
             self.db_combo.blockSignals(False)
 
@@ -1069,11 +560,11 @@ class SmetaMainWindow(QMainWindow):
             name (str): имя базы (без расширения).
         """
         try:
-            self._save_draft()
+            self._save_draft_now()
             self.db_mgr.flush()
             self.db_mgr.close()
         except Exception:
-            pass
+            logger.exception("Ошибка закрытия текущей БД при переключении")
         try:
             self.db_folder = folder
             self.db_mgr = DatabaseManager(folder, name)
@@ -1086,9 +577,15 @@ class SmetaMainWindow(QMainWindow):
         self._refresh_startup_draft_snapshot()
         self._save_settings()
         self._refresh_db_list()
+        # Сбрасываем поля поиска, чтобы новая база не отображалась
+        # с фильтром, оставшимся от предыдущей.
+        self.works_filter_edit.clear()
+        self.materials_filter_edit.clear()
+        self.split_filter_edit.clear()
         self._refresh_works_table()
         self._refresh_materials_table()
         self._refresh_link_works_combo()
+        self._refresh_links_table()
         self._refresh_works_combo()
         self._refresh_split_view()
         self.statusBar().showMessage(f"Активная база: {os.path.join(folder, name + '.db')}")
@@ -1696,6 +1193,7 @@ class SmetaMainWindow(QMainWindow):
         p1 = apply_price_koeff(self.ref_work_price1.value(), self.ref_work_price2.value(), self.koeff_price)
         self.db_mgr.update_work(wid, name=name, unit=self.ref_work_unit.text().strip(),
                                 price_1=p1, price_2=self.ref_work_price2.value())
+        self.db_mgr.flush()
         self._refresh_works_table()
         self._refresh_works_combo()
         self._refresh_link_works_combo()
@@ -2628,6 +2126,18 @@ class SmetaMainWindow(QMainWindow):
     # Черновик
     # =======================================================================
     def _save_draft(self):
+        """Откладывает автосохранение черновика (дебаунс).
+
+        При частых изменениях файл пишется не на каждое действие, а не чаще
+        одного раза в ``_DRAFT_DEBOUNCE_MS`` мс после последнего вызова.
+        Для немедленной записи (например, при закрытии) используйте
+        ``_save_draft_now()``.
+        """
+        self._draft_timer.start(self._DRAFT_DEBOUNCE_MS)
+
+    def _save_draft_now(self):
+        """Немедленно записывает черновик сметы в файл."""
+        self._draft_timer.stop()
         draft_path = os.path.join(self.db_folder, DRAFT_FILE)
         try:
             current_state = {
@@ -2665,6 +2175,7 @@ class SmetaMainWindow(QMainWindow):
                 self._startup_draft_snapshot = f.read()
         except Exception:
             # Не удалось прочитать — откат при выходе будет запрещён
+            logger.exception("Не удалось прочитать черновик на старте: %s", draft_path)
             self._startup_draft_path = None
             return
         try:
@@ -2715,7 +2226,7 @@ class SmetaMainWindow(QMainWindow):
             except Exception:
                 # Не удалось прочитать — снимок остаётся None,
                 # при выходе черновик будет удалён
-                pass
+                logger.exception("Не удалось прочитать снимок черновика: %s", draft_path)
 
 
     # =======================================================================
@@ -2880,10 +2391,12 @@ class SmetaMainWindow(QMainWindow):
         запуска. Параметры интерфейса (ширины колонок, геометрия, настройки)
         и база данных сохраняются в любом случае.
         """
+        # Останавливаем таймер, чтобы timerEvent не обращался к удалённым виджетам
+        self.killTimer(self.datetime_timer)
         if self._skip_draft_save_on_close:
             self._restore_startup_draft()
         else:
-            self._save_draft()
+            self._save_draft_now()
         self._skip_draft_save_on_close = False
         self._save_column_widths()
         self._save_window_geometry()
@@ -3007,7 +2520,7 @@ class SmetaMainWindow(QMainWindow):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(widths, f, ensure_ascii=False)
         except Exception:
-            pass
+            logger.exception("Не удалось сохранить ширины колонок")
 
     @staticmethod
     def _column_count(table):
@@ -3061,7 +2574,7 @@ class SmetaMainWindow(QMainWindow):
             self._apply_widths(self.extra_table, widths.get("extra_table"))
             self._apply_widths(self.split_table, widths.get("split_table"))
         except Exception:
-            pass
+            logger.exception("Не удалось загрузить ширины колонок")
 
     @classmethod
     def _apply_widths(cls, table, widths):
@@ -3082,41 +2595,46 @@ class SmetaMainWindow(QMainWindow):
                 pass
 
     def _save_window_geometry(self):
-        """Сохраняет размер и позицию главного окна в JSON-файл.
+        """Сохраняет размер и позицию главного окна в HEX-файл.
         
         Использует QMainWindow.saveGeometry() для сериализации состояния окна
         (размер, позиция, состояние развёрнутости) и записывает его в hex-строку
-        в файл window_geometry.json в папке базы данных. Вызывается при закрытии
+        в файл window_geometry.hex в папке базы данных. Вызывается при закрытии
         окна (closeEvent).
         """
         try:
             geo = self.saveGeometry()
-            path = os.path.join(self.db_folder, "window_geometry.json")
+            path = os.path.join(self.db_folder, "window_geometry.hex")
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(geo.data().hex(), f, ensure_ascii=False)
+                f.write(geo.data().hex())
         except Exception:
-            pass
+            logger.exception("Не удалось сохранить геометрию окна")
 
     def _load_window_geometry(self):
-        """Загружает размер и позицию главного окна из JSON-файла.
+        """Загружает размер и позицию главного окна из HEX-файла.
         
-        Читает hex-строку из файла window_geometry.json и восстанавливает
+        Читает hex-строку из файла window_geometry.hex и восстанавливает
         состояние окна через QMainWindow.restoreGeometry(). Если файл
         отсутствует или повреждён, окно открывается с размером по умолчанию.
         Вызывается при инициализации главного окна.
         """
         try:
-            path = os.path.join(self.db_folder, "window_geometry.json")
+            path = os.path.join(self.db_folder, "window_geometry.hex")
             if not os.path.exists(path):
-                return
+                return False
             with open(path, "r", encoding="utf-8") as f:
                 hex_str = f.read().strip()
+
             if not hex_str:
-                return
-            geo_data = bytes.fromhex(hex_str)
-            self.restoreGeometry(geo_data)
+                return False
+            
+            if not self.restoreGeometry(QByteArray.fromHex(hex_str.encode("ascii"))):
+                logger.warning("Геометрия окна не восстановлена (файл повреждён или от другой версии Qt)")
+                return False
+            return True
         except Exception:
-            pass
+            logger.exception("Не удалось загрузить геометрию окна")
+            return False
 
     # =======================================================================
     # Сохранение / Загрузка настроек
@@ -3141,7 +2659,7 @@ class SmetaMainWindow(QMainWindow):
             if "koeff_price" in settings:
                 self.koeff_price = settings["koeff_price"]
         except Exception:
-            pass
+            logger.exception("Не удалось загрузить настройки")
 
     def _save_settings(self):
         """Сохраняет настройки приложения в JSON-файл в рабочей папке.
@@ -3227,6 +2745,9 @@ class SmetaMainWindow(QMainWindow):
                       self.extra_betonopump1, self.extra_betonopump2),
         }
         self._undo_stack.append(state)
+        # Ограничиваем размер undo-стека, чтобы память не росла бесконечно
+        if len(self._undo_stack) > self._MAX_UNDO:
+            self._undo_stack = self._undo_stack[-self._MAX_UNDO:]
         self._redo_stack.clear()  # Очищаем redo-стек при новом действии
 
     def _undo(self):
@@ -3328,7 +2849,7 @@ class SmetaMainWindow(QMainWindow):
             if self._do_export_to_excel():
                 self.close()
         elif msg.clickedButton() == btn_save_draft:
-            self._save_draft()
+            self._save_draft_now()
             self.close()
         elif msg.clickedButton() == btn_exit_no_save:
             # Выход без сохранения: при закрытии черновик будет откачен
@@ -3426,6 +2947,8 @@ def _load_app_icon() -> QIcon:
 
 def main():
     """Запускает приложение «Сметчик PRO» (версия — в константе APP_VERSION)."""
+    setup_logging()
+    logger.info("Запуск %s", APP_TITLE)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     icon = _load_app_icon()
@@ -3434,7 +2957,10 @@ def main():
     window = SmetaMainWindow()
     if not icon.isNull():
         window.setWindowIcon(icon)
-    window.show()
+    if window._has_saved_geometry:
+        window.show()
+    else:
+        window.showMaximized()
     sys.exit(app.exec())
 
 

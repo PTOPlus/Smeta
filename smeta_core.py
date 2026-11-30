@@ -276,14 +276,25 @@ def build_work_block(work_name, vol, db, next_num, db_manager=None):
             price_m1 = to_float(r['Цена_мат_1'])
             rashod2 = to_float(r['Расход_2'])
             price_m2 = to_float(r['Цена_мат_2'])
-            qty1 = round(rashod1 * vol, 3)
-            qty2 = round(rashod2 * vol, 3)
+            # round_up: если DataFrame содержит колонку 'round_up' (META_COLS),
+            # используем её; иначе False (legacy-формат не содержит этого флага)
+            round_up = False
+            if 'round_up' in r.index:
+                round_up = bool(r['round_up'])
+            qty1 = rashod1 * vol
+            qty2 = rashod2 * vol
+            if round_up:
+                qty1 = math.ceil(qty1)
+                qty2 = math.ceil(qty2)
+            else:
+                qty1 = round(qty1, 3)
+                qty2 = round(qty2, 3)
             cost1 = round(qty1 * price_m1, 2)
             cost2 = round(qty2 * price_m2, 2)
             mat_total1 += cost1
             mat_total2 += cost2
             rows.append(("", f"{MATERIAL_PREFIX}{mat_name}", str(r['Ед_изм']), rashod1, qty1, price_m1, cost1,
-                         rashod2, qty2, price_m2, cost2))
+                         rashod2, qty2, price_m2, cost2, round_up))
         
         combined1 = round(work_cost1 + mat_total1, 2)
         combined2 = round(work_cost2 + mat_total2, 2)
@@ -341,6 +352,12 @@ def rebuild_smeta(rows):
             flush_node()
             user_vol = to_float(vals[4], 0.0)
             work_vol = user_vol if user_vol > 0 else 1.0
+            
+            # Защита: vals должен содержать как минимум 11 элементов
+            # (10 колонок CALC_HEADERS + 1 возможный round_up)
+            if len(vals) < 11:
+                out.append(tuple(vals))
+                continue
             
             price1 = to_float(vals[5])
             price2 = to_float(vals[9])

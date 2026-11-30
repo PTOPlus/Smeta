@@ -1,0 +1,270 @@
+# -*- coding: utf-8 -*-
+"""
+dialogs.py
+Диалоги приложения «Сметчик PRO»: создание новой базы данных, настройки
+приложения и управление разделами сметы.
+"""
+import os
+
+from PyQt6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QComboBox, QMessageBox, QFileDialog, QFormLayout, QHeaderView,
+    QDoubleSpinBox, QAbstractItemView, QTableWidget, QTableWidgetItem,
+)
+
+
+class NewDatabaseDialog(QDialog):
+    """Диалог создания новой базы данных или выбора существующей."""
+
+    def __init__(self, parent=None):
+        """Строит диалог с полями папки и имени новой базы данных.
+
+        Args:
+            parent: Родительское виджет (окно приложения) или None.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("Новая база данных")
+        self.setFixedSize(500, 300)
+
+        layout = QVBoxLayout()
+
+        # Выбор папки
+        form = QFormLayout()
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setText(os.path.join(os.getcwd(), "db"))
+        self.folder_edit.setPlaceholderText("Папка для базы данных")
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setText("smeta_db")
+        self.name_edit.setPlaceholderText("Имя базы (без расширения)")
+
+        btn_browse = QPushButton("...")
+        btn_browse.clicked.connect(self._browse_folder)
+
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.folder_edit)
+        folder_row.addWidget(btn_browse)
+
+        form.addRow("Папка базы данных:", folder_row)
+        form.addRow("Имя базы данных:", self.name_edit)
+        layout.addLayout(form)
+
+        # Описание
+        desc = QLabel(
+            "Создаёт новую пустую базу данных SQLite в указанной папке.\n"
+            "Все существующие данные в этой папке будут сохранены в резервную копию."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #666; font-size: 10pt;")
+        layout.addWidget(desc)
+
+        # Кнопки
+        btn_row = QHBoxLayout()
+        btn_create = QPushButton("Создать базу")
+        btn_create.setDefault(True)
+        btn_cancel = QPushButton("Отмена")
+
+        btn_create.clicked.connect(self.accept)
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_row.addStretch()
+        btn_row.addWidget(btn_create)
+        btn_row.addWidget(btn_cancel)
+        layout.addLayout(btn_row)
+
+        self.setLayout(layout)
+
+    def _browse_folder(self):
+        """Открывает диалог выбора папки и подставляет путь в поле папки."""
+        d = QFileDialog.getExistingDirectory(self, "Выберите папку")
+        if d:
+            self.folder_edit.setText(d)
+
+    def get_values(self):
+        """Возвращает параметры новой базы, введённые пользователем.
+
+        Returns:
+            tuple[str, str]: (путь к папке базы, имя базы без расширения).
+        """
+        return (
+            self.folder_edit.text().strip(),
+            self.name_edit.text().strip(),
+        )
+
+
+class SettingsDialog(QDialog):
+    """Диалог настроек приложения."""
+
+    def __init__(self, parent=None):
+        """Строит диалог настроек: папки базы/экспорта и коэффициент В1 от В2.
+
+        Args:
+            parent: Родительское виджет (окно приложения) или None.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("Настройки")
+        self.setFixedSize(450, 280)
+
+        folder_w = QLineEdit()
+        export_w = QLineEdit()
+        koeff_w = QDoubleSpinBox()
+        koeff_w.setRange(0.1, 3.0)
+        koeff_w.setDecimals(3)
+        koeff_w.setValue(1.0)
+
+        btn_browse_folder = QPushButton("...")
+        btn_browse_export = QPushButton("...")
+
+        def on_browse_folder():
+            """Выбирает папку базы данных через диалог и подставляет её в поле."""
+            d = QFileDialog.getExistingDirectory(self, "Папка базы данных")
+            if d:
+                folder_w.setText(d)
+
+        def on_browse_export():
+            """Выбирает папку экспорта смет через диалог и подставляет её в поле."""
+            d = QFileDialog.getExistingDirectory(self, "Папка экспорта смет")
+            if d:
+                export_w.setText(d)
+
+        btn_browse_folder.clicked.connect(on_browse_folder)
+        btn_browse_export.clicked.connect(on_browse_export)
+
+        row_folder = QHBoxLayout()
+        row_folder.addWidget(QLabel("Папка базы данных:"))
+        row_folder.addWidget(folder_w)
+        row_folder.addWidget(btn_browse_folder)
+
+        row_export = QHBoxLayout()
+        row_export.addWidget(QLabel("Папка экспорта:"))
+        row_export.addWidget(export_w)
+        row_export.addWidget(btn_browse_export)
+
+        row_koeff = QHBoxLayout()
+        row_koeff.addWidget(QLabel("Коэффициент В1 от В2:"))
+        row_koeff.addWidget(koeff_w)
+
+        btn_save = QPushButton("Сохранить")
+        btn_cancel = QPushButton("Отмена")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self.accept)
+        btn_cancel.clicked.connect(self.reject)
+
+        row_btn = QHBoxLayout()
+        row_btn.addWidget(btn_save)
+        row_btn.addWidget(btn_cancel)
+
+        layout = QVBoxLayout()
+        layout.addLayout(row_folder)
+        layout.addLayout(row_export)
+        layout.addLayout(row_koeff)
+        layout.addStretch()
+        layout.addLayout(row_btn)
+        self.setLayout(layout)
+
+        self.folder_edit = folder_w
+        self.export_edit = export_w
+        self.koeff_spin = koeff_w
+
+    def get_values(self):
+        """Возвращает настройки, выбранные пользователем.
+
+        Returns:
+            tuple[str, str, float]: (папка базы данных, папка экспорта,
+            коэффициент цены варианта 1 относительно варианта 2).
+        """
+        return (
+            self.folder_edit.text().strip(),
+            self.export_edit.text().strip(),
+            self.koeff_spin.value(),
+        )
+
+
+class SectionDialog(QDialog):
+    """Диалог для управления разделами сметы."""
+
+    def __init__(self, sections, parent=None):
+        """Строит диалог со списком разделов и полем добавления нового.
+
+        Args:
+            sections (list[str]): Текущий список названий разделов сметы.
+                Копируется, исходный список диалогом не изменяется.
+            parent: Родительское виджет (окно приложения) или None.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("Разделы сметы")
+        self.setMinimumSize(400, 300)
+        self.sections = list(sections)
+
+        layout = QVBoxLayout()
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Название нового раздела")
+        form.addRow("Название:", self.name_edit)
+
+        btn_add = QPushButton("Добавить раздел")
+        btn_add.clicked.connect(self._add_section)
+        form.addRow("", btn_add)
+        layout.addLayout(form)
+
+        self.list_widget = QTableWidget()
+        self.list_widget.setColumnCount(2)
+        self.list_widget.setHorizontalHeaderLabels(["№", "Название"])
+        self.list_widget.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.list_widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._refresh_list()
+        layout.addWidget(self.list_widget)
+
+        btn_remove = QPushButton("Удалить выбранный")
+        btn_remove.clicked.connect(self._remove_selected)
+        btn_ok = QPushButton("OK")
+        btn_cancel = QPushButton("Отмена")
+        btn_ok.setDefault(True)
+
+        row_btn = QHBoxLayout()
+        row_btn.addWidget(btn_remove)
+        row_btn.addStretch()
+        row_btn.addWidget(btn_cancel)
+        row_btn.addWidget(btn_ok)
+        layout.addLayout(row_btn)
+
+        btn_ok.clicked.connect(self.accept)
+        btn_cancel.clicked.connect(self.reject)
+        self.setLayout(layout)
+
+    def _refresh_list(self):
+        """Перезаполняет таблицу разделов текущим содержимым self.sections."""
+        self.list_widget.setRowCount(len(self.sections))
+        for i, sec in enumerate(self.sections):
+            self.list_widget.setItem(i, 0, QTableWidgetItem(str(i + 1)))
+            self.list_widget.setItem(i, 1, QTableWidgetItem(sec))
+
+    def _add_section(self):
+        """Добавляет раздел из поля ввода; дубликаты отклоняются с предупреждением."""
+        name = self.name_edit.text().strip()
+        if not name:
+            return
+        if name in self.sections:
+            QMessageBox.warning(self, "Ошибка", "Раздел уже существует.")
+            return
+        self.sections.append(name)
+        self.name_edit.clear()
+        self._refresh_list()
+
+    def _remove_selected(self):
+        """Удаляет раздел, выделенный в таблице (если выделение есть)."""
+        rows = self.list_widget.selectionModel().selectedRows()
+        if not rows:
+            return
+        self.sections.pop(rows[0].row())
+        self._refresh_list()
+
+    def get_sections(self):
+        """Возвращает список разделов после работы диалога.
+
+        Returns:
+            list[str]: Названия разделов в порядке их следования в смете.
+        """
+        return self.sections

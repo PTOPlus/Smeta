@@ -175,6 +175,8 @@ def classify(code: str, unit: str) -> str:
     Returns:
         str: KIND_MACHINE для кодов «91.*» и единицы «маш.-ч», иначе KIND_MATERIAL.
     """
+    code = str(code).strip()
+    unit = str(unit).strip()
     if code.startswith("91.") or unit == "маш.-ч":
         return KIND_MACHINE
     return KIND_MATERIAL
@@ -332,6 +334,7 @@ def export_split_prices_to_excel(records, output_path: str,
         return value
 
     wb = xlsxwriter.Workbook(output_path, {"constant_memory": True})
+    ws = None
     try:
         ws = wb.add_worksheet("Цены")
 
