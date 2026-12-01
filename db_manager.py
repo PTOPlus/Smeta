@@ -120,6 +120,11 @@ class DatabaseManager:
         # Глубина пакета (batch): >0 — откладывать запись на диск
         self._batch_depth = 0
 
+        # Был ли бэкап создан после последнего изменения (для flush).
+        # Ставится при записи через _persist() → _save_to_sqlite().
+        # Сбрасывается после успешного бэкапа.
+        self._dirty_since_backup = False
+
         # Индексы «имя → позиция» для быстрого поиска без полного скана
         # DataFrame. Строятся лениво, сбрасываются при любой мутации кэша.
         self._works_index = None
@@ -129,6 +134,10 @@ class DatabaseManager:
         self.conn = sqlite3.connect(self.sqlite_path)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
+
+        # SQLite встроенная lower() НЕ обрабатывает Unicode (кириллицу).
+        # Переопределяем её через Python — корректно работает с любым Unicode.
+        self.conn.create_function("lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
 
         # Регистрируем автоматическое закрытие БД при выходе из процесса
         atexit.register(self._close_at_exit)
@@ -386,6 +395,7 @@ class DatabaseManager:
             finally:
                 dst.close()
             self._prune_backups()
+            self._dirty_since_backup = False
         except Exception:
             logger.exception("Не удалось создать резервную копию БД")
 
@@ -465,6 +475,13 @@ class DatabaseManager:
             self.conn.execute("PRAGMA foreign_keys=ON")
 
         self.conn.commit()
+
+        # Если была запись (dirty-флаги были выставлены) — отмечаем, что
+        # с момента последнего бэкапа данные менялись. flush() на выходе
+        # создаст резервную копию один раз.
+        if (self.works_dirty or self.materials_dirty
+                or self.work_materials_dirty or self.split_prices_dirty):
+            self._dirty_since_backup = True
 
         self.works_dirty = False
         self.materials_dirty = False
@@ -643,13 +660,18 @@ class DatabaseManager:
     
     def flush(self):
         """Принудительно сохраняет все изменения на диск.
-        
-        Проверяет dirty-флаги и вызывает _save_to_sqlite() при наличии изменений.
+
+        Создаёт резервную копию, только если данные менялись после
+        предыдущего бэкапа (_dirty_since_backup). Повторные вызовы без
+        изменений не плодят лишние .bak-файлы — это устраняет проблему
+        «бэкап на каждый выход/переключение базы».
         """
         if (self.works_dirty or self.materials_dirty
                 or self.work_materials_dirty or self.split_prices_dirty):
-            self._backup_database() # одна копия на выход, не на каждое удаление
             self._save_to_sqlite()
+        # Бэкап — один раз на изменение данных, а не на каждый вызов flush().
+        if self._dirty_since_backup:
+            self._backup_database()
 
     # -------------------------------------------------------------------------
     # Методы для работы с работами

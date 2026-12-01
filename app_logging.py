@@ -70,12 +70,18 @@ def setup_logging(log_dir: str = None, level: int = logging.INFO) -> logging.Log
 def get_logger(name: str = None) -> logging.Logger:
     """Возвращает логгер приложения (при необходимости — с именем подмодуля).
 
+    Если ``setup_logging()`` ещё не вызывался, вызывает его автоматически
+    (без лог-файла, только консоль), чтобы логи не терялись при любом
+    порядке импортов модулей.
+
     Args:
         name (str, optional): имя подмодуля (например, ``"db_manager"``).
 
     Returns:
         logging.Logger: логгер с общим префиксом ``smeta``.
     """
+    if not _configured:
+        setup_logging()
     if name:
         return logging.getLogger(f"{LOGGER_NAME}.{name}")
     return logging.getLogger(LOGGER_NAME)

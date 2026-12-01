@@ -561,17 +561,33 @@ class SmetaMainWindow(QMainWindow):
         """
         try:
             self._save_draft_now()
-            self.db_mgr.flush()
-            self.db_mgr.close()
         except Exception:
-            logger.exception("Ошибка закрытия текущей БД при переключении")
+            logger.exception("Ошибка сохранения черновика при переключении базы")
+
+        # Старый менеджер закрываем только если он реально создан: при
+        # неудачном _load_settings на старте self.db_mgr ещё None.
+        if self.db_mgr is not None:
+            try:
+                self.db_mgr.flush()
+            except Exception:
+                logger.exception("Ошибка сохранения текущей БД при переключении")
+            try:
+                self.db_mgr.close()
+            except Exception:
+                logger.exception("Ошибка закрытия текущей БД при переключении")
+
+        # Новый менеджер создаём во временной переменной: если конструктор
+        # упадёт, self.db_mgr не должна остаться ссылкой на уже закрытое
+        # соединение предыдущей базы.
         try:
-            self.db_folder = folder
-            self.db_mgr = DatabaseManager(folder, name)
-            self.db_name = name  # присваиваем только после успешного открытия
+            new_mgr = DatabaseManager(folder, name)
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Не удалось открыть базу данных:\n{e}")
             return
+
+        self.db_mgr = new_mgr
+        self.db_folder = folder
+        self.db_name = name  # присваиваем только после успешного открытия
         # Обновляем снимок черновика для новой базы: читаем файл (если есть)
         # для корректной работы «Выйти без сохранения» после переключения.
         self._refresh_startup_draft_snapshot()

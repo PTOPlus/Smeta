@@ -348,17 +348,20 @@ def rebuild_smeta(rows):
             out.append(tuple(vals))
             continue
 
-        if is_work(name):
+        row_is_work = is_work(name)
+
+        # Короткие строки (например, загруженные из Excel со старой или
+        # урезанной структурой) дополняем пустыми значениями до полного
+        # набора колонок: ниже читаются vals[8] и vals[10], и без этого
+        # одна такая строка роняла всю пересборку сметы с IndexError.
+        if (row_is_work or is_material(name)) and len(vals) < 11:
+            vals = vals + [""] * (11 - len(vals))
+
+        if row_is_work:
             flush_node()
             user_vol = to_float(vals[4], 0.0)
             work_vol = user_vol if user_vol > 0 else 1.0
-            
-            # Защита: vals должен содержать как минимум 11 элементов
-            # (10 колонок CALC_HEADERS + 1 возможный round_up)
-            if len(vals) < 11:
-                out.append(tuple(vals))
-                continue
-            
+
             price1 = to_float(vals[5])
             price2 = to_float(vals[9])
             vals[0] = next_num

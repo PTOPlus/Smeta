@@ -177,7 +177,10 @@ def classify(code: str, unit: str) -> str:
     """
     code = str(code).strip()
     unit = str(unit).strip()
-    if code.startswith("91.") or unit == "маш.-ч":
+    # Внутренние пробелы (в том числе неразрывные) в коде ресурса не должны
+    # мешать распознаванию машин: «91. 01.01» → «91.01.01».
+    code_cmp = code.replace(" ", "").replace("\xa0", "")
+    if code_cmp.startswith("91.") or unit == "маш.-ч":
         return KIND_MACHINE
     return KIND_MATERIAL
 
@@ -334,7 +337,6 @@ def export_split_prices_to_excel(records, output_path: str,
         return value
 
     wb = xlsxwriter.Workbook(output_path, {"constant_memory": True})
-    ws = None
     try:
         ws = wb.add_worksheet("Цены")
 

@@ -36,6 +36,7 @@ class SplitPriceTableModel(QAbstractTableModel):
         super().__init__()
         self._all = None      # отфильтрованные данные без сортировки
         self._data = None     # отображаемые данные (с учётом сортировки)
+        self._values = None   # numpy-представление _data для быстрого доступа в data()
         self._sort_col = -1   # -1 — сортировка не применена
         self._sort_order = Qt.SortOrder.AscendingOrder
         self._sorting = False  # защита от рекурсии при сбросе модели внутри sort()
@@ -51,10 +52,12 @@ class SplitPriceTableModel(QAbstractTableModel):
         if df is None or len(df) == 0:
             self._all = None
             self._data = None
+            self._values = None
         else:
             cols = [c for c in self.SPLIT_COLUMNS if c in df.columns]
             self._all = df[cols].reset_index(drop=True)
             self._data = self._sorted(self._all)
+            self._values = None if self._data is None else self._data.to_numpy()
         self.endResetModel()
 
     def _sorted(self, df):
@@ -100,6 +103,7 @@ class SplitPriceTableModel(QAbstractTableModel):
         try:
             self.beginResetModel()
             self._data = self._sorted(self._all)
+            self._values = None if self._data is None else self._data.to_numpy()
             self.endResetModel()
         finally:
             self._sorting = False
@@ -111,6 +115,7 @@ class SplitPriceTableModel(QAbstractTableModel):
         if self._all is not None:
             self.beginResetModel()
             self._data = self._all
+            self._values = None if self._data is None else self._data.to_numpy()
             self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -126,6 +131,11 @@ class SplitPriceTableModel(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         """Возвращает значение ячейки.
 
+        Данные берутся из кэшированного numpy-массива ``_values``: прямой
+        вызов ``self._data.iloc[row, col]`` на каждой ячейке при прокрутке
+        47k строк даёт тысячи обращений к тяжёлому индекатору pandas за
+        секунду. ``_values`` обновляется вместе с ``_data``.
+
         Args:
             index (QModelIndex): индекс ячейки.
             role: роль данных.
@@ -133,15 +143,15 @@ class SplitPriceTableModel(QAbstractTableModel):
         Returns:
             Значение ячейки при DisplayRole, иначе None.
         """
-        if not index.isValid() or self._data is None:
+        if not index.isValid() or self._values is None:
             return None
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         row = index.row()
         col = index.column()
-        if row < 0 or row >= len(self._data) or col >= len(self._data.columns):
+        if row < 0 or col < 0 or row >= self._values.shape[0] or col >= self._values.shape[1]:
             return None
-        val = self._data.iloc[row, col]
+        val = self._values[row, col]
         if isinstance(val, float):
             if math.isnan(val):
                 return ""
