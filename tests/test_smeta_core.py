@@ -128,6 +128,80 @@ class TestRebuildSmeta:
         out = core.rebuild_smeta(rows)
         assert any(core.is_section(str(r[1])) for r in out)
 
+    def test_short_work_row_does_not_crash(self):
+        # Строка работы из Excel с урезанной структурой (< 11 колонок)
+        # не должна ронять пересборку (пункт 9 — защита от IndexError).
+        rows = [
+            (1, "Работа: Кровля", "м2", "-", 10.0, 100.0, 1000.0),
+        ]
+        out = core.rebuild_smeta(rows)
+        assert any(core.is_work(str(r[1])) for r in out)
+
+    def test_short_material_row_does_not_crash(self):
+        # Материал с коротким кортежем — тоже не должен ронять пересборку.
+        rows = [
+            _make_work_row("Кровля", 10),
+            ("", "    > Мат", "шт", 2, 20, 5, 100),
+        ]
+        out = core.rebuild_smeta(rows)
+        assert any(core.is_material(str(r[1])) for r in out)
+
+
+class TestParseExportedSheet:
+    def _header(self):
+        return ["№ п/п", "Наименование", "Ед. изм.", "Норма", "Объём",
+                "Цена", "Стоимость", "Норма", "Объём", "Цена", "Стоимость"]
+
+    def test_volume_with_comma(self):
+        # Объём «12,5» с запятой не должен обнуляться (пункт 11).
+        values = [
+            self._header(),
+            [1, "Гидроизоляция", "м2", "-", "12,5", 100, 1250, "-", "12,5", 90, 1125],
+        ]
+        parsed = core.parse_exported_sheet(values)
+        works = [s for s in parsed["sequence"] if s[0] == "work"]
+        assert works[0][2] == 12.5
+
+    def test_non_numeric_volume_no_crash(self):
+        values = [
+            self._header(),
+            [1, "Гидроизоляция", "м2", "-", "договорная", 100, 1250, "-", 1, 90, 1125],
+        ]
+        parsed = core.parse_exported_sheet(values)
+        works = [s for s in parsed["sequence"] if s[0] == "work"]
+        assert works[0][2] == 0.0
+
+
+class TestExportImportRoundtrip:
+    """Экспорт → импорт сохраняет стоимости (пункт 12).
+
+    xlsxwriter не вычисляет формулы; если не передавать value, импорт через
+    openpyxl(data_only=True) читает нули.
+    """
+
+    def test_work_cost_survives_roundtrip(self, tmp_path):
+        import openpyxl
+        rows = [
+            _make_work_row("Кровля", 10, price1=100, price2=90),
+            _make_material_row("Мат", 2, 5, 2, 4, 20, 20, 100, 80),
+        ]
+        rows = core.rebuild_smeta(rows)
+        path = str(tmp_path / "rt.xlsx")
+        core.export_smeta_to_excel(rows, path, title="Тест",
+                                   overhead1=100.0, overhead2=90.0)
+
+        wb = openpyxl.load_workbook(path, data_only=True)
+        values = [list(r) for r in wb["Смета"].iter_rows(values_only=True)]
+        # Стоимость работы (колонка 6) должна быть 1100, а не 0.
+        work_costs = [r[6] for r in values
+                      if r and len(r) > 6 and r[1]
+                      and "Кровля" in str(r[1]) and "ИТОГО" not in str(r[1])
+                      and not str(r[1]).startswith(">")]
+        assert any(abs(c - 1100.0) < 1e-6 for c in work_costs)
+        # Надкладные читаются из доп. расходов.
+        parsed = core.parse_exported_sheet(values)
+        assert parsed["overhead"] == (100.0, 90.0)
+
 
 class TestComputeGrandTotals:
     def test_sums_totals(self):

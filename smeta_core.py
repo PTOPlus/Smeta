@@ -601,8 +601,8 @@ def parse_exported_sheet(sheet_values):
 
         if "Накладные" in name or "транспортные" in name:
             try:
-                val1 = float(row[6]) if len(row) > 6 and not (isinstance(row[6], float) and math.isnan(row[6])) else 0.0
-                val2 = float(row[10]) if len(row) > 10 and not (isinstance(row[10], float) and math.isnan(row[10])) else 0.0
+                val1 = to_float(row[6]) if len(row) > 6 else 0.0
+                val2 = to_float(row[10]) if len(row) > 10 else 0.0
                 overhead = (val1, val2)
             except (ValueError, TypeError, IndexError):
                 pass
@@ -610,8 +610,8 @@ def parse_exported_sheet(sheet_values):
         
         if "Подъёмные" in name or "Подъемные" in name or "грузопод" in name.lower():
             try:
-                val1 = float(row[6]) if len(row) > 6 and not (isinstance(row[6], float) and math.isnan(row[6])) else 0.0
-                val2 = float(row[10]) if len(row) > 10 and not (isinstance(row[10], float) and math.isnan(row[10])) else 0.0
+                val1 = to_float(row[6]) if len(row) > 6 else 0.0
+                val2 = to_float(row[10]) if len(row) > 10 else 0.0
                 lifting = (val1, val2)
             except (ValueError, TypeError, IndexError):
                 pass
@@ -619,8 +619,8 @@ def parse_exported_sheet(sheet_values):
             
         if "вывоз" in name.lower() and "мусор" in name.lower():
             try:
-                val1 = float(row[6]) if len(row) > 6 and not (isinstance(row[6], float) and math.isnan(row[6])) else 0.0
-                val2 = float(row[10]) if len(row) > 10 and not (isinstance(row[10], float) and math.isnan(row[10])) else 0.0
+                val1 = to_float(row[6]) if len(row) > 6 else 0.0
+                val2 = to_float(row[10]) if len(row) > 10 else 0.0
                 lifting_trash = (val1, val2)
             except (ValueError, TypeError, IndexError):
                 pass
@@ -628,8 +628,8 @@ def parse_exported_sheet(sheet_values):
 
         if "бетононасос" in name.lower():
             try:
-                val1 = float(row[6]) if len(row) > 6 and not (isinstance(row[6], float) and math.isnan(row[6])) else 0.0
-                val2 = float(row[10]) if len(row) > 10 and not (isinstance(row[10], float) and math.isnan(row[10])) else 0.0
+                val1 = to_float(row[6]) if len(row) > 6 else 0.0
+                val2 = to_float(row[10]) if len(row) > 10 else 0.0
                 betonopump = (val1, val2)
             except (ValueError, TypeError, IndexError):
                 pass
@@ -641,7 +641,7 @@ def parse_exported_sheet(sheet_values):
 
         if is_numbered:
             try:
-                vol = float(row[4]) if len(row) > 4 and not (isinstance(row[4], float) and math.isnan(row[4])) else 0.0
+                vol = to_float(row[4]) if len(row) > 4 else 0.0
             except (ValueError, TypeError, IndexError):
                 vol = 0.0
             sequence.append(('work', name, vol))
@@ -842,6 +842,11 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
 
     workonly_total1_refs, workonly_total2_refs = [], []
     matonly_total1_refs, matonly_total2_refs = [], []
+    # Параллельные списки значений (не адресов) для кэширования в формулах.
+    # xlsxwriter не считает формулы — при импорте через openpyxl(data_only=True)
+    # без value формула читается как 0.
+    workonly_vals1, workonly_vals2 = [], []
+    matonly_vals1, matonly_vals2 = [], []
     seen_work1, seen_work2 = {}, {}
     seen_mat1, seen_mat2 = {}, {}
 
@@ -887,17 +892,43 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
             row_mat_start = excel_row + 3
             row_mat_end = row_mat_start + len(mats) - 1
 
+            # Заранее вычисляем стоимости материалов, чтобы передать их
+            # кэшированными значениями в формулы Excel (см. ниже value=...):
+            # xlsxwriter сам формулы не считает, а импорт читает файл через
+            # openpyxl(data_only=True). Без value импорт получил бы нули.
+            work_cost1 = round(vol * price_w1, 2)
+            work_cost2 = round(vol * price_w2, 2)
+            mat_total1 = 0.0
+            mat_total2 = 0.0
+            for mvals in mats:
+                _norm1 = to_float(mvals[3])
+                _norm2 = to_float(mvals[7])
+                _ru = bool(len(mvals) > 11 and mvals[11])
+                _q1 = _norm1 * vol
+                _q2 = _norm2 * vol
+                if _ru:
+                    _q1 = math.ceil(_q1)
+                    _q2 = math.ceil(_q2)
+                else:
+                    _q1 = round(_q1, 3)
+                    _q2 = round(_q2, 3)
+                mat_total1 += round(_q1 * to_float(mvals[5]), 2)
+                mat_total2 += round(_q2 * to_float(mvals[9]), 2)
+            mat_total1 = round(mat_total1, 2)
+            mat_total2 = round(mat_total2, 2)
+
+
             ws.write(row_top, 0, work_num, f_item_ctr)
             ws.write(row_top, 1, work_name, f_item_txt)
             ws.write(row_top, 2, unit_w, f_item_ctr)
             ws.write_blank(row_top, 3, None, f_item_txt)
             ws.write(row_top, 4, vol, f_item_num)
             ws.write(row_top, 5, price_w1, f_item_num)
-            ws.write_formula(row_top, 6, f"={RC(row_workonly, 6)}+{RC(row_matonly, 6)}", f_item_num)
+            ws.write_formula(row_top, 6, f"={RC(row_workonly, 6)}+{RC(row_matonly, 6)}", f_item_num, round(work_cost1 + mat_total1, 2))
             ws.write_blank(row_top, 7, None, f_item_txt)
             ws.write(row_top, 8, vol, f_item_num)
             ws.write(row_top, 9, price_w2, f_item_num)
-            ws.write_formula(row_top, 10, f"={RC(row_workonly, 10)}+{RC(row_matonly, 10)}", f_item_num)
+            ws.write_formula(row_top, 10, f"={RC(row_workonly, 10)}+{RC(row_matonly, 10)}", f_item_num, round(work_cost2 + mat_total2, 2))
 
             ws.write_blank(row_workonly, 0, None, f_blank)
             ws.write(row_workonly, 1, "в т.ч.: - работы:", f_break_txt)
@@ -905,26 +936,30 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
             ws.write_blank(row_workonly, 3, None, f_blank)
             ws.write_blank(row_workonly, 4, None, f_blank)  
             price_cell(seen_work1, work_name, row_workonly, 5, price_w1, f_break_num)
-            ws.write_formula(row_workonly, 6, f"={RC(row_top, 4)}*{RC(row_workonly, 5)}", f_break_num)
+            ws.write_formula(row_workonly, 6, f"={RC(row_top, 4)}*{RC(row_workonly, 5)}", f_break_num, work_cost1)
             ws.write_blank(row_workonly, 7, None, f_blank)
             ws.write_blank(row_workonly, 8, None, f_blank)
             price_cell(seen_work2, work_name, row_workonly, 9, price_w2, f_break_num)
-            ws.write_formula(row_workonly, 10, f"={RC(row_top, 8)}*{RC(row_workonly, 9)}", f_break_num)
+            ws.write_formula(row_workonly, 10, f"={RC(row_top, 8)}*{RC(row_workonly, 9)}", f_break_num, work_cost2)
             workonly_total1_refs.append(RC(row_workonly, 6))
             workonly_total2_refs.append(RC(row_workonly, 10))
+            workonly_vals1.append(work_cost1)
+            workonly_vals2.append(work_cost2)
 
             ws.write_blank(row_matonly, 0, None, f_blank)
             ws.write(row_matonly, 1, "- материалы:", f_break_txt)
             for c in (2, 3, 4, 5, 7, 8, 9):
                 ws.write_blank(row_matonly, c, None, f_blank)
             if mats:
-                ws.write_formula(row_matonly, 6, f"=SUM({RC(row_mat_start, 6)}:{RC(row_mat_end, 6)})", f_break_num)
-                ws.write_formula(row_matonly, 10, f"=SUM({RC(row_mat_start, 10)}:{RC(row_mat_end, 10)})", f_break_num)
+                ws.write_formula(row_matonly, 6, f"=SUM({RC(row_mat_start, 6)}:{RC(row_mat_end, 6)})", f_break_num, mat_total1)
+                ws.write_formula(row_matonly, 10, f"=SUM({RC(row_mat_start, 10)}:{RC(row_mat_end, 10)})", f_break_num, mat_total2)
             else:
                 ws.write(row_matonly, 6, 0, f_break_num)
                 ws.write(row_matonly, 10, 0, f_break_num)
             matonly_total1_refs.append(RC(row_matonly, 6))
             matonly_total2_refs.append(RC(row_matonly, 10))
+            matonly_vals1.append(mat_total1)
+            matonly_vals2.append(mat_total2)
 
             for k, mvals in enumerate(mats):
                 r = row_mat_start + k
@@ -934,23 +969,38 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
                 norm2 = to_float(mvals[7])
                 round_up = bool(len(mvals) > 11 and mvals[11])
 
+                # Значения для кэша формул (см. комментарий выше). Объём и
+                # стоимость материала считаются так же, как в Excel-формуле.
+                price_m1 = to_float(mvals[5])
+                price_m2 = to_float(mvals[9])
+                qty1 = norm1 * vol
+                qty2 = norm2 * vol
+                if round_up:
+                    qty1 = math.ceil(qty1)
+                    qty2 = math.ceil(qty2)
+                else:
+                    qty1 = round(qty1, 3)
+                    qty2 = round(qty2, 3)
+                cost1 = round(qty1 * price_m1, 2)
+                cost2 = round(qty2 * price_m2, 2)
+
                 ws.write_blank(r, 0, None, f_blank)
                 ws.write(r, 1, mat_name, f_mat_txt)
                 ws.write(r, 2, unit_m, f_mat_txt)
                 ws.write(r, 3, norm1, f_mat_num)
                 if round_up:
-                    ws.write_formula(r, 4, f"=ROUNDUP({RC(r, 3)}*{RC(row_top, 4)},0)", f_mat_num)
+                    ws.write_formula(r, 4, f"=ROUNDUP({RC(r, 3)}*{RC(row_top, 4)},0)", f_mat_num, qty1)
                 else:
-                    ws.write_formula(r, 4, f"={RC(r, 3)}*{RC(row_top, 4)}", f_mat_num)
-                price_cell(seen_mat1, mat_name, r, 5, to_float(mvals[5]), f_mat_num)
-                ws.write_formula(r, 6, f"={RC(r, 4)}*{RC(r, 5)}", f_mat_num)
+                    ws.write_formula(r, 4, f"={RC(r, 3)}*{RC(row_top, 4)}", f_mat_num, qty1)
+                price_cell(seen_mat1, mat_name, r, 5, price_m1, f_mat_num)
+                ws.write_formula(r, 6, f"={RC(r, 4)}*{RC(r, 5)}", f_mat_num, cost1)
                 ws.write(r, 7, norm2, f_mat_num)
                 if round_up:
-                    ws.write_formula(r, 8, f"=ROUNDUP({RC(r, 7)}*{RC(row_top, 8)},0)", f_mat_num)
+                    ws.write_formula(r, 8, f"=ROUNDUP({RC(r, 7)}*{RC(row_top, 8)},0)", f_mat_num, qty2)
                 else:
-                    ws.write_formula(r, 8, f"={RC(r, 7)}*{RC(row_top, 8)}", f_mat_num)
-                price_cell(seen_mat2, mat_name, r, 9, to_float(mvals[9]), f_mat_num)
-                ws.write_formula(r, 10, f"={RC(r, 8)}*{RC(r, 9)}", f_mat_num)
+                    ws.write_formula(r, 8, f"={RC(r, 7)}*{RC(row_top, 8)}", f_mat_num, qty2)
+                price_cell(seen_mat2, mat_name, r, 9, price_m2, f_mat_num)
+                ws.write_formula(r, 10, f"={RC(r, 8)}*{RC(r, 9)}", f_mat_num, cost2)
 
             excel_row = row_mat_end + 1
             i = j
@@ -984,43 +1034,55 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
     mats_f1 = "+".join(matonly_total1_refs) if matonly_total1_refs else "0"
     mats_f2 = "+".join(matonly_total2_refs) if matonly_total2_refs else "0"
 
+    # Итоговые суммы вариантов — для кэшированных значений формул сводных
+    # строк и ИТОГО (см. комментарий в блоке работ).
+    sum_works1 = round(sum(workonly_vals1), 2)
+    sum_works2 = round(sum(workonly_vals2), 2)
+    sum_mats1 = round(sum(matonly_vals1), 2)
+    sum_mats2 = round(sum(matonly_vals2), 2)
+
+    def _ratio(a, b):
+        return 0 if a == 0 else round(b / a, 3)
+
     ws.write(row_works, 1, "в т.ч.: - работы:", f_sub_lbl)
-    ws.write_formula(row_works, 6, f"={works_f1}", f_sub_num)
-    ws.write_formula(row_works, 10, f"={works_f2}", f_sub_num)
-    ws.write_formula(row_works, 9, f"=IF({RC(row_works,6)}=0,0,{RC(row_works,10)}/{RC(row_works,6)})", f_ratio)
+    ws.write_formula(row_works, 6, f"={works_f1}", f_sub_num, sum_works1)
+    ws.write_formula(row_works, 10, f"={works_f2}", f_sub_num, sum_works2)
+    ws.write_formula(row_works, 9, f"=IF({RC(row_works,6)}=0,0,{RC(row_works,10)}/{RC(row_works,6)})", f_ratio, _ratio(sum_works1, sum_works2))
 
     ws.write(row_mats, 1, "- материалы:", f_sub_lbl)
-    ws.write_formula(row_mats, 6, f"={mats_f1}", f_sub_num)
-    ws.write_formula(row_mats, 10, f"={mats_f2}", f_sub_num)
-    ws.write_formula(row_mats, 9, f"=IF({RC(row_mats,6)}=0,0,{RC(row_mats,10)}/{RC(row_mats,6)})", f_ratio)
+    ws.write_formula(row_mats, 6, f"={mats_f1}", f_sub_num, sum_mats1)
+    ws.write_formula(row_mats, 10, f"={mats_f2}", f_sub_num, sum_mats2)
+    ws.write_formula(row_mats, 9, f"=IF({RC(row_mats,6)}=0,0,{RC(row_mats,10)}/{RC(row_mats,6)})", f_ratio, _ratio(sum_mats1, sum_mats2))
 
     ws.write(row_overhead, 1, "Накладные и транспортные расходы", f_sub_lbl)
     ws.write(row_overhead, 6, overhead1, f_sub_num)
     ws.write(row_overhead, 10, overhead2, f_sub_num)
-    ws.write_formula(row_overhead, 9, f"=IF({RC(row_overhead,6)}=0,0,{RC(row_overhead,10)}/{RC(row_overhead,6)})", f_ratio)
+    ws.write_formula(row_overhead, 9, f"=IF({RC(row_overhead,6)}=0,0,{RC(row_overhead,10)}/{RC(row_overhead,6)})", f_ratio, _ratio(overhead1, overhead2))
 
     ws.write(row_lifting, 1, "Подъёмные механизмы", f_sub_lbl)
     ws.write(row_lifting, 6, lift1, f_sub_num)
     ws.write(row_lifting, 10, lift2, f_sub_num)
-    ws.write_formula(row_lifting, 9, f"=IF({RC(row_lifting,6)}=0,0,{RC(row_lifting,10)}/{RC(row_lifting,6)})", f_ratio)
+    ws.write_formula(row_lifting, 9, f"=IF({RC(row_lifting,6)}=0,0,{RC(row_lifting,10)}/{RC(row_lifting,6)})", f_ratio, _ratio(lift1, lift2))
 
     ws.write(row_trash, 1, "Вывоз мусора", f_sub_lbl)
     ws.write(row_trash, 6, trash1, f_sub_num)
     ws.write(row_trash, 10, trash2, f_sub_num)
-    ws.write_formula(row_trash, 9, f"=IF({RC(row_trash,6)}=0,0,{RC(row_trash,10)}/{RC(row_trash,6)})", f_ratio)
+    ws.write_formula(row_trash, 9, f"=IF({RC(row_trash,6)}=0,0,{RC(row_trash,10)}/{RC(row_trash,6)})", f_ratio, _ratio(trash1, trash2))
 
     ws.write(row_betonopump, 1, "Бетононасос", f_sub_lbl)
     ws.write(row_betonopump, 6, betonopump1, f_sub_num)
     ws.write(row_betonopump, 10, betonopump2, f_sub_num)
-    ws.write_formula(row_betonopump, 9, f"=IF({RC(row_betonopump,6)}=0,0,{RC(row_betonopump,10)}/{RC(row_betonopump,6)})", f_ratio)
+    ws.write_formula(row_betonopump, 9, f"=IF({RC(row_betonopump,6)}=0,0,{RC(row_betonopump,10)}/{RC(row_betonopump,6)})", f_ratio, _ratio(betonopump1, betonopump2))
 
     ws.write(row_total, 1, "ИТОГО:", f_total_lbl)
     total_f1 = f"={RC(row_works,6)}+{RC(row_mats,6)}+{RC(row_overhead,6)}+{RC(row_lifting,6)}+{RC(row_trash,6)}+{RC(row_betonopump,6)}"
     total_f2 = f"={RC(row_works,10)}+{RC(row_mats,10)}+{RC(row_overhead,10)}+{RC(row_lifting,10)}+{RC(row_trash,10)}+{RC(row_betonopump,10)}"
-    ws.write_formula(row_total, 6, total_f1, f_total_num)
-    ws.write_formula(row_total, 10, total_f2, f_total_num)
-    ws.write_formula(row_total, 8, f"={RC(row_total,6)}-{RC(row_total,10)}", f_total_num)
-    ws.write_formula(row_total, 9, f"=IF({RC(row_total,6)}=0,0,{RC(row_total,10)}/{RC(row_total,6)})", f_ratio)
+    total1 = round(sum_works1 + sum_mats1 + overhead1 + lift1 + trash1 + betonopump1, 2)
+    total2 = round(sum_works2 + sum_mats2 + overhead2 + lift2 + trash2 + betonopump2, 2)
+    ws.write_formula(row_total, 6, total_f1, f_total_num, total1)
+    ws.write_formula(row_total, 10, total_f2, f_total_num, total2)
+    ws.write_formula(row_total, 8, f"={RC(row_total,6)}-{RC(row_total,10)}", f_total_num, round(total1 - total2, 2))
+    ws.write_formula(row_total, 9, f"=IF({RC(row_total,6)}=0,0,{RC(row_total,10)}/{RC(row_total,6)})", f_ratio, _ratio(total1, total2))
 
     wb.close()
     return output_path

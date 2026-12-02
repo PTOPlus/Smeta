@@ -423,6 +423,9 @@ class SmetaMainWindow(QMainWindow):
             self.extra_table.setItem(r, 1, _cell("0.00", True))
             self.extra_table.setItem(r, 2, _cell("0.00", True))
 
+        # Сигнал подключаем ПОСЛЕ заполнения строк: иначе каждый программный
+        # setItem при инициализации вызывает _on_extra_table_changed → лишние
+        # push_undo + пересборка сметы (8 шт.) на каждый запуск приложения.
         self.extra_table.cellChanged.connect(self._on_extra_table_changed)
         # Фиксированная высота: 4 строки + шапка
         self.extra_table.setFixedHeight(4 * TABLE_ROW_HEIGHT + 32)
