@@ -96,21 +96,26 @@ class SettingsDialog(QDialog):
     """Диалог настроек приложения."""
 
     def __init__(self, parent=None):
-        """Строит диалог настроек: папки базы/экспорта и коэффициент В1 от В2.
+        """Строит диалог настроек: папки базы/экспорта и коэффициенты В1 от В2
+        отдельно для работ и материалов.
 
         Args:
             parent: Родительское виджет (окно приложения) или None.
         """
         super().__init__(parent)
         self.setWindowTitle("Настройки")
-        self.setFixedSize(450, 280)
+        self.setFixedSize(450, 320)
 
         folder_w = QLineEdit()
         export_w = QLineEdit()
-        koeff_w = QDoubleSpinBox()
-        koeff_w.setRange(0.1, 3.0)
-        koeff_w.setDecimals(3)
-        koeff_w.setValue(1.0)
+        koeff_work_w = QDoubleSpinBox()
+        koeff_work_w.setRange(0.1, 3.0)
+        koeff_work_w.setDecimals(3)
+        koeff_work_w.setValue(1.0)
+        koeff_mat_w = QDoubleSpinBox()
+        koeff_mat_w.setRange(0.1, 3.0)
+        koeff_mat_w.setDecimals(3)
+        koeff_mat_w.setValue(1.0)
 
         btn_browse_folder = QPushButton("...")
         btn_browse_export = QPushButton("...")
@@ -140,9 +145,13 @@ class SettingsDialog(QDialog):
         row_export.addWidget(export_w)
         row_export.addWidget(btn_browse_export)
 
-        row_koeff = QHBoxLayout()
-        row_koeff.addWidget(QLabel("Коэффициент В1 от В2:"))
-        row_koeff.addWidget(koeff_w)
+        row_koeff_work = QHBoxLayout()
+        row_koeff_work.addWidget(QLabel("Коэффициент В1 от В2 (работы):"))
+        row_koeff_work.addWidget(koeff_work_w)
+
+        row_koeff_mat = QHBoxLayout()
+        row_koeff_mat.addWidget(QLabel("Коэффициент В1 от В2 (материалы):"))
+        row_koeff_mat.addWidget(koeff_mat_w)
 
         btn_save = QPushButton("Сохранить")
         btn_cancel = QPushButton("Отмена")
@@ -157,26 +166,30 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout()
         layout.addLayout(row_folder)
         layout.addLayout(row_export)
-        layout.addLayout(row_koeff)
+        layout.addLayout(row_koeff_work)
+        layout.addLayout(row_koeff_mat)
         layout.addStretch()
         layout.addLayout(row_btn)
         self.setLayout(layout)
 
         self.folder_edit = folder_w
         self.export_edit = export_w
-        self.koeff_spin = koeff_w
+        self.koeff_work_spin = koeff_work_w
+        self.koeff_mat_spin = koeff_mat_w
 
     def get_values(self):
         """Возвращает настройки, выбранные пользователем.
 
         Returns:
-            tuple[str, str, float]: (папка базы данных, папка экспорта,
-            коэффициент цены варианта 1 относительно варианта 2).
+            tuple[str, str, float, float]: (папка базы данных, папка экспорта,
+            коэффициент цены В1 от В2 для работ, коэффициент цены В1 от В2
+            для материалов).
         """
         return (
             self.folder_edit.text().strip(),
             self.export_edit.text().strip(),
-            self.koeff_spin.value(),
+            self.koeff_work_spin.value(),
+            self.koeff_mat_spin.value(),
         )
 
 

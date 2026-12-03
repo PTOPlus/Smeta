@@ -524,12 +524,15 @@ def parse_exported_sheet(sheet_values):
     sequence = []
 
     if sheet_values:
-        for row in sheet_values[:3]:
+        for row in sheet_values[:6]:
             for cell in row:
-                if cell and isinstance(cell, str) and len(str(cell).strip()) > 20:
-                    if "Смета" in cell or "смета" in cell or "Коммерческое" in cell:
-                        title = str(cell).strip()
-                        break
+                if cell and isinstance(cell, str): 
+                    s = str(cell).strip() 
+                    if len(s) > 5 or ("Смета" in s or "смета" in s or "Коммерческое" in s): 
+                        title = s 
+                        break 
+            if title: 
+                break
 
     def _safe_str(val):
         if val is None:
@@ -580,9 +583,14 @@ def parse_exported_sheet(sheet_values):
                 sequence.append(('section', str0.replace(SECTION_PREFIX, "").strip()))
                 continue
         
-        if not str1 and str0 and not str0.replace('.', '').isdigit() and len(str0) > 3:
-            if "Гидроизоляция" in str0 or "Устройство" in str0 or "Монтаж" in str0:
-                sequence.append(('section', str0))
+        # Раздел: колонка B пустая, в A — название (с префиксом или без) 
+        if not str1 and str0 and not str0.replace('.', '').isdigit() and len(str0) > 0:
+            name = str0.strip() 
+            if name.startswith(SECTION_PREFIX): 
+                name = name[len(SECTION_PREFIX):].strip() 
+            if name: 
+                # не пустой после снятия префикса 
+                sequence.append(('section', name)) 
                 continue
         
         if not str1:
@@ -645,6 +653,12 @@ def parse_exported_sheet(sheet_values):
             except (ValueError, TypeError, IndexError):
                 vol = 0.0
             sequence.append(('work', name, vol))
+        elif not str0:
+            # Строка без номера в col A: если нет данных в col C (ед. изм.),
+            # это раздел (например, после редактирования файла в Excel).
+            col2 = safe_str(row[2]) if len(row) > 2 else ""
+            if not col2:
+                sequence.append(('section', name))
 
     return {
         'title': title,

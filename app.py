@@ -60,6 +60,51 @@ def _cell(value, right_align=False):
     return item
 
 
+def _get_base_dir() -> str:
+    """Возвращает базовую директорию приложения (для settings.json и папок db/export).
+
+    Приоритет — текущая рабочая директория. Если она недоступна (например, exe
+    запущен из удалённой, переименованной или отключённой сетевой папки, из-за
+    чего os.getcwd() бросает OSError), откатываемся к папке рядом с исполняемым
+    файлом или скриптом, чтобы приложение не падало на старте.
+    """
+    try:
+        return os.getcwd()
+    except OSError:
+        base = (os.path.dirname(sys.executable)
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        logger.warning("os.getcwd() недоступен, используется базовая директория: %s", base)
+        return base
+
+
+def _is_dir_writable(path: str) -> bool:
+    """Проверяет, доступна ли директория для записи (создаёт её при необходимости).
+
+    Используется при загрузке настроек: если путь из settings.json указывает на
+    недоступную папку (нет прав, отключённый сетевой/съёмный диск и т. п.),
+    приложение не должно использовать её — иначе падает на создании БД.
+
+    Args:
+        path (str): путь к проверяемой директории.
+
+    Returns:
+        bool: True, если директорию можно создать/в неё можно писать.
+    """
+    if not path:
+        return False
+    try:
+        os.makedirs(path, exist_ok=True)
+        # os.access на Windows не всегда надёжен — проверяем запись тестовым файлом
+        probe = os.path.join(path, ".smeta_write_test.tmp")
+        with open(probe, "w") as f:
+            f.write("")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Главное окно
 # ---------------------------------------------------------------------------
@@ -84,10 +129,12 @@ class SmetaMainWindow(QMainWindow):
         self.resize(*WINDOW_SIZE)
 
         # --- Состояние ---
-        self.db_folder = os.path.join(os.getcwd(), "db")
+        base_dir = _get_base_dir()
+        self.db_folder = os.path.join(base_dir, "db")
         self.db_name = "smeta_db"
-        self.export_folder = os.path.join(os.getcwd(), "export")
-        self.koeff_price = 1.0
+        self.export_folder = os.path.join(base_dir, "export")
+        self.koeff_work = 1.0
+        self.koeff_material = 1.0
         self.db_mgr = None
 
         # Данные сметы
@@ -129,8 +176,17 @@ class SmetaMainWindow(QMainWindow):
         self._load_settings()
 
         # --- БД ---
-        os.makedirs(self.db_folder, exist_ok=True)
-        self.db_mgr = DatabaseManager(self.db_folder, self.db_name)
+        try:
+            os.makedirs(self.db_folder, exist_ok=True)
+            self.db_mgr = DatabaseManager(self.db_folder, self.db_name)
+        except Exception as e:
+            logger.error(f"Ошибка загрузки базы данных: {e}", exc_info=True)
+            self.db_mgr = None
+            QMessageBox.warning(
+                self, "Ошибка загрузки базы данных",
+                f"Не удалось загрузить базу данных:\n{e}\n\n"
+                "Приложение продолжит работу без базы данных."
+            )
 
         # --- Меню ---
         self._create_menu()
@@ -211,8 +267,10 @@ class SmetaMainWindow(QMainWindow):
         self.datetime_label.setText(now.strftime("%d.%m.%Y %H:%M:%S"))
 
     def _update_koeff_label(self):
-        """Обновляет метку с текущим коэффициентом цены из настроек."""
-        self.koeff_label.setText(f"Текущее значение  k={self.koeff_price:g}")
+        """Обновляет метку с текущими коэффициентами цены из настроек."""
+        self.koeff_label.setText(
+            f"Кэф. В1 от В2: работы {self.koeff_work:g}, материалы {self.koeff_material:g}"
+        )
 
     # =======================================================================
     # Меню
@@ -1037,7 +1095,7 @@ class SmetaMainWindow(QMainWindow):
 
         Для каждой выделенной строки создаёт или обновляет материал:
         name, unit из сплит-формы; price_2 = price_vat (с НДС 22%),
-        price_1 = price_2 * koeff_price (коэффициент k из настроек).
+        price_1 = price_2 * koeff_material (коэффициент для материалов из настроек).
         """
         sel = self.split_table.selectionModel().selectedRows()
         if not sel:
@@ -1056,7 +1114,7 @@ class SmetaMainWindow(QMainWindow):
             items.append({
                 'name': name,
                 'unit': str(rec['unit']).strip(),
-                'price_1': round(price_vat * self.koeff_price, 2),
+                'price_1': round(price_vat * self.koeff_material, 2),
                 'price_2': price_vat,
             })
 
@@ -1123,8 +1181,8 @@ class SmetaMainWindow(QMainWindow):
         """Сохраняет изменения ячейки таблицы работ в БД.
 
         При правке цены В2, если цена В1 пустая или равна нулю, цена В1
-        автоматически подставляется как В2 * koeff_price (коэффициент из
-        настроек) и обновляется в таблице.
+        автоматически подставляется как В2 * koeff_work (коэффициент для
+        работ из настроек) и обновляется в таблице.
         """
         row = item.row()
         col = item.column()
@@ -1144,7 +1202,7 @@ class SmetaMainWindow(QMainWindow):
                 self.db_mgr.update_work(wid, unit=val)
             elif col == 3:
                 price2 = to_float(self.works_table.item(row, 4).text())
-                price1 = apply_price_koeff(to_float(val), price2, self.koeff_price)
+                price1 = apply_price_koeff(to_float(val), price2, self.koeff_work)
                 self.db_mgr.update_work(wid, price_1=price1)
                 # Форматируем отображение
                 self.works_table.blockSignals(True)
@@ -1153,7 +1211,7 @@ class SmetaMainWindow(QMainWindow):
             elif col == 4:
                 price2 = to_float(val)
                 price1 = to_float(self.works_table.item(row, 3).text())
-                new_price1 = apply_price_koeff(price1, price2, self.koeff_price)
+                new_price1 = apply_price_koeff(price1, price2, self.koeff_work)
                 self.db_mgr.update_work(wid, price_2=price2)
                 self.works_table.blockSignals(True)
                 self.works_table.item(row, col).setText(f"{price2:.2f}")
@@ -1181,7 +1239,7 @@ class SmetaMainWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "Ошибка", "Введите название работы.")
             return
-        p1 = apply_price_koeff(p1, p2, self.koeff_price)
+        p1 = apply_price_koeff(p1, p2, self.koeff_work)
         self.db_mgr.add_work(name, unit, p1, p2)
         self._refresh_works_table()
         self._refresh_works_combo()
@@ -1209,7 +1267,7 @@ class SmetaMainWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "Ошибка", "Введите название работы.")
             return
-        p1 = apply_price_koeff(self.ref_work_price1.value(), self.ref_work_price2.value(), self.koeff_price)
+        p1 = apply_price_koeff(self.ref_work_price1.value(), self.ref_work_price2.value(), self.koeff_work)
         self.db_mgr.update_work(wid, name=name, unit=self.ref_work_unit.text().strip(),
                                 price_1=p1, price_2=self.ref_work_price2.value())
         self.db_mgr.flush()
@@ -1301,8 +1359,8 @@ class SmetaMainWindow(QMainWindow):
         """Сохраняет изменения ячейки таблицы материалов в БД.
 
         При правке цены В2, если цена В1 пустая или равна нулю, цена В1
-        автоматически подставляется как В2 * koeff_price (коэффициент из
-        настроек) и обновляется в таблице.
+        автоматически подставляется как В2 * koeff_material (коэффициент для
+        материалов из настроек) и обновляется в таблице.
         """
         row = item.row()
         col = item.column()
@@ -1322,7 +1380,7 @@ class SmetaMainWindow(QMainWindow):
                 self.db_mgr.update_material(mid, unit=val)
             elif col == 3:
                 price2 = to_float(self.materials_table.item(row, 4).text())
-                price1 = apply_price_koeff(to_float(val), price2, self.koeff_price)
+                price1 = apply_price_koeff(to_float(val), price2, self.koeff_material)
                 self.db_mgr.update_material(mid, price_1=price1)
                 self.materials_table.blockSignals(True)
                 self.materials_table.item(row, col).setText(f"{price1:.2f}")
@@ -1330,7 +1388,7 @@ class SmetaMainWindow(QMainWindow):
             elif col == 4:
                 price2 = to_float(val)
                 price1 = to_float(self.materials_table.item(row, 3).text())
-                new_price1 = apply_price_koeff(price1, price2, self.koeff_price)
+                new_price1 = apply_price_koeff(price1, price2, self.koeff_material)
                 self.db_mgr.update_material(mid, price_2=price2)
                 self.materials_table.blockSignals(True)
                 self.materials_table.item(row, col).setText(f"{price2:.2f}")
@@ -1356,7 +1414,7 @@ class SmetaMainWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "Ошибка", "Введите название материала.")
             return
-        p1 = apply_price_koeff(p1, p2, self.koeff_price)
+        p1 = apply_price_koeff(p1, p2, self.koeff_material)
         self.db_mgr.add_material(name, unit, p1, p2)
         self._refresh_materials_table()
         self.statusBar().showMessage(f"Добавлен материал: {name}")
@@ -1381,7 +1439,7 @@ class SmetaMainWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "Ошибка", "Введите название материала.")
             return
-        p1 = apply_price_koeff(self.ref_mat_price1.value(), self.ref_mat_price2.value(), self.koeff_price)
+        p1 = apply_price_koeff(self.ref_mat_price1.value(), self.ref_mat_price2.value(), self.koeff_material)
         self.db_mgr.update_material(mid, name=name, unit=self.ref_mat_unit.text().strip(),
                                      price_1=p1, price_2=self.ref_mat_price2.value())
         self._refresh_materials_table()
@@ -1537,11 +1595,11 @@ class SmetaMainWindow(QMainWindow):
                                                     to_float(self.links_table.item(row, 2).text()), val)
             elif col == 4:
                 price2 = to_float(self.links_table.item(row, 5).text())
-                val = apply_price_koeff(val, price2, self.koeff_price)
+                val = apply_price_koeff(val, price2, self.koeff_material)
                 self.db_mgr.update_material(mat_id, price_1=val)
             elif col == 5:
                 price1 = to_float(self.links_table.item(row, 4).text())
-                new_price1 = apply_price_koeff(price1, val, self.koeff_price)
+                new_price1 = apply_price_koeff(price1, val, self.koeff_material)
                 self.db_mgr.update_material(mat_id, price_2=val)
                 if new_price1 != price1:
                     self.db_mgr.update_material(mat_id, price_1=new_price1)
@@ -1876,20 +1934,24 @@ class SmetaMainWindow(QMainWindow):
         name = str(row_data[1]).strip()
 
         if is_section(name):
-            new_name, ok = QInputDialog.getText(self, "Редактирование раздела",
+            try:
+                new_name, ok = QInputDialog.getText(self, "Редактирование раздела",
                                                  "Название раздела:",
-                                                 Qt.InputMode.TextInput,
+                                                 QLineEdit.EchoMode.Normal,
                                                  clean_name(name))
-            if ok and new_name:
-                self._push_undo_state()
-                idx = self.sections.index(clean_name(name)) if clean_name(name) in self.sections else -1
-                if idx >= 0:
-                    self.sections[idx] = new_name
-                row_data[1] = f"{SECTION_PREFIX}{new_name}"
-                self.smeta_rows[row] = tuple(row_data)
-                self._update_table_from_rows()
-                self._save_draft()
-            return
+                if ok and new_name:
+                    self._push_undo_state()
+                    idx = self.sections.index(clean_name(name)) if clean_name(name) in self.sections else -1
+                    if idx >= 0:
+                        self.sections[idx] = new_name
+                    row_data[1] = f"{SECTION_PREFIX}{new_name}"
+                    self.smeta_rows[row] = tuple(row_data)
+                    self._update_table_from_rows()
+                    self._save_draft()
+                return
+            except Exception:
+                # Неудача
+                logger.exception("Не удалось редактировать название раздела двойным кликом: %s", name)
 
         editable = EDITABLE_WORK if is_work(name) else (EDITABLE_MAT if is_material(name) else set())
         if not editable or col not in editable:
@@ -2297,7 +2359,10 @@ class SmetaMainWindow(QMainWindow):
             self._push_undo_state()
             self.smeta_rows = []
             self.sections = []
-            self.smeta_title = parsed['title'] if parsed['title'] else "Смета"
+            
+            if parsed['title']: 
+                self.smeta_title = parsed['title'] 
+                self.title_edit.setText(self.smeta_title)
             self.title_edit.setText(self.smeta_title)
 
             self.extra_overhead1 = self.extra_overhead2 = 0.0
@@ -2315,6 +2380,8 @@ class SmetaMainWindow(QMainWindow):
             for item in seq:
                 if item[0] == 'section':
                     self.sections.append(item[1])
+                    section_row = ("", f"{SECTION_PREFIX}{item[1]}", "", "", "", "", "", "", "", "", "")
+                    self.smeta_rows.append(section_row)
                 elif item[0] == 'work':
                     block = build_work_block(item[1], item[2], None, len(self.smeta_rows) + 1, self.db_mgr)
                     if block:
@@ -2372,7 +2439,7 @@ class SmetaMainWindow(QMainWindow):
             work_name = rec['work']
             work = self.db_mgr.get_work_by_name(work_name)
             if work is None:
-                wp1 = apply_price_koeff(rec['work_price_1'], rec['work_price_2'], self.koeff_price)
+                wp1 = apply_price_koeff(rec['work_price_1'], rec['work_price_2'], self.koeff_work)
                 work_id = self.db_mgr.add_work(work_name, rec['work_unit'], wp1, rec['work_price_2'])
                 works_added += 1
             else:
@@ -2383,7 +2450,7 @@ class SmetaMainWindow(QMainWindow):
                 continue
             mat = self.db_mgr.get_material_by_name(mat_name)
             if mat is None:
-                mp1 = apply_price_koeff(rec['mat_price_1'], rec['mat_price_2'], self.koeff_price)
+                mp1 = apply_price_koeff(rec['mat_price_1'], rec['mat_price_2'], self.koeff_material)
                 mat_id = self.db_mgr.add_material(mat_name, rec['mat_unit'], mp1, rec['mat_price_2'])
                 materials_added += 1
             else:
@@ -2664,36 +2731,55 @@ class SmetaMainWindow(QMainWindow):
         Читает файл settings.json и восстанавливает пути к папкам базы данных
         и экспорта, а также коэффициент цены В1 от В2.
         Вызывается при инициализации главного окна до создания БД.
+        Пути проверяются на доступность: если папка недоступна для записи,
+        используется значение по умолчанию.
         """
         try:
-            path = os.path.join(os.getcwd(), SETTINGS_FILE)
+            path = os.path.join(_get_base_dir(), SETTINGS_FILE)
             if not os.path.exists(path):
                 return
             with open(path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
             if "db_folder" in settings:
-                self.db_folder = settings["db_folder"]
+                candidate = settings["db_folder"]
+                if _is_dir_writable(candidate):
+                    self.db_folder = candidate
+                else:
+                    logger.warning("Папка БД из настроек недоступна: %s. Используется: %s",
+                                   candidate, self.db_folder)
             if "export_folder" in settings:
-                self.export_folder = settings["export_folder"]
-            if "koeff_price" in settings:
-                self.koeff_price = settings["koeff_price"]
+                candidate = settings["export_folder"]
+                if _is_dir_writable(candidate):
+                    self.export_folder = candidate
+                else:
+                    logger.warning("Папка экспорта из настроек недоступна: %s. Используется: %s",
+                                   candidate, self.export_folder)
+            if "koeff_work" in settings:
+                self.koeff_work = settings["koeff_work"]
+            elif "koeff_price" in settings:
+                # Обратная совместимость со старой настройкой koeff_price
+                self.koeff_work = settings["koeff_price"]
+                self.koeff_material = settings["koeff_price"]
+            if "koeff_material" in settings:
+                self.koeff_material = settings["koeff_material"]
         except Exception:
             logger.exception("Не удалось загрузить настройки")
 
     def _save_settings(self):
         """Сохраняет настройки приложения в JSON-файл в рабочей папке.
         
-        Записывает текущие значения db_folder, export_folder и koeff_price
-        в файл settings.json. Вызывается после сохранения настроек в диалоге
-        и при закрытии окна.
+        Записывает текущие значения db_folder, export_folder, koeff_work и
+        koeff_material в файл settings.json. Вызывается после сохранения
+        настроек в диалоге и при закрытии окна.
         """
         try:
             settings = {
                 "db_folder": self.db_folder,
                 "export_folder": self.export_folder,
-                "koeff_price": self.koeff_price,
+                "koeff_work": self.koeff_work,
+                "koeff_material": self.koeff_material,
             }
-            path = os.path.join(os.getcwd(), SETTINGS_FILE)
+            path = os.path.join(_get_base_dir(), SETTINGS_FILE)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
         except Exception:
@@ -2737,14 +2823,16 @@ class SmetaMainWindow(QMainWindow):
         dlg = SettingsDialog(self)
         dlg.folder_edit.setText(self.db_folder)
         dlg.export_edit.setText(self.export_folder)
-        dlg.koeff_spin.setValue(self.koeff_price)
+        dlg.koeff_work_spin.setValue(self.koeff_work)
+        dlg.koeff_mat_spin.setValue(self.koeff_material)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            folder, export, koeff = dlg.get_values()
+            folder, export, koeff_work, koeff_mat = dlg.get_values()
             if folder:
                 self.db_folder = folder
             if export:
                 self.export_folder = export
-            self.koeff_price = koeff
+            self.koeff_work = koeff_work
+            self.koeff_material = koeff_mat
             self._update_koeff_label()
             self._save_settings()
             self.statusBar().showMessage("Настройки сохранены")
