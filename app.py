@@ -17,8 +17,8 @@ from PyQt6.QtWidgets import (
     QFormLayout, QHeaderView, QDoubleSpinBox, QMenu,
     QAbstractItemView, QInputDialog, QTableView, QProgressBar,
 )
-from PyQt6.QtCore import Qt, QModelIndex, QTimer, QByteArray
-from PyQt6.QtGui import QAction, QFont, QIcon, QKeySequence, QColor
+from PyQt6.QtCore import Qt, QModelIndex, QTimer, QByteArray, QUrl
+from PyQt6.QtGui import QAction, QFont, QIcon, QKeySequence, QColor, QDesktopServices
 
 from smeta_core import (
     build_work_block, rebuild_smeta, resync_smeta_with_db, compute_grand_totals,
@@ -39,7 +39,7 @@ from constants import (
     SPLIT_DEFAULT_WIDTHS,
 )
 from widgets import SplitPriceTableModel, SplitFormLoadThread
-from dialogs import NewDatabaseDialog, SettingsDialog, SectionDialog
+from dialogs import NewDatabaseDialog, SettingsDialog, SectionDialog, DatabaseStartupDialog
 
 logger = get_logger("app")
 
@@ -173,7 +173,13 @@ class SmetaMainWindow(QMainWindow):
         self.copied_row = None
 
         # --- Настройки (загружаем до создания БД) ---
+        self._settings_db_valid = False
         self._load_settings()
+
+        # --- Если настройки отсутствуют или путь к БД недоступен — показываем диалог ---
+        if not self._settings_db_valid:
+            if not self._show_startup_db_dialog():
+                sys.exit(0)
 
         # --- БД ---
         try:
@@ -929,10 +935,12 @@ class SmetaMainWindow(QMainWindow):
 
         # Кнопки
         btn_row = QHBoxLayout()
+        btn_download = QPushButton("🌐 Скачать сплит-форму с сайта ФГИС ЦС"); btn_download.clicked.connect(self._open_fgis_website)
         btn_load = QPushButton("📥 Загрузить сплит-форму"); btn_load.clicked.connect(self._load_split_form)
         btn_export = QPushButton("📤 Выгрузить в Excel"); btn_export.clicked.connect(self._export_split_prices)
         btn_clear = QPushButton("🗑 Очистить"); btn_clear.clicked.connect(self._clear_split_prices)
         btn_transfer = QPushButton("➡️ Перенести в справочник"); btn_transfer.clicked.connect(self._transfer_split_to_materials)
+        btn_row.addWidget(btn_download)
         btn_row.addWidget(btn_load)
         btn_row.addWidget(btn_export)
         btn_row.addWidget(btn_clear)
@@ -959,6 +967,18 @@ class SmetaMainWindow(QMainWindow):
         df = self.db_mgr.search_split_prices(query, kind)
         self._split_model.set_data(df)
         self.split_count_label.setText(f"Записей: {df.shape[0]}")
+
+    def _open_fgis_website(self):
+        """Открывает раздел «Сметные цены и индексы» сайта ФГИС ЦС в браузере.
+
+        На странице необходимо выбрать субъект РФ, ценовую зону и квартал,
+        после чего скачать файл сплит-формы кнопкой «Скачать сплит-форму».
+        """
+        QDesktopServices.openUrl(QUrl("https://fgiscs.minstroyrf.ru/prices"))
+        self.statusBar().showMessage(
+            "Открыт сайт ФГИС ЦС. Выберите регион и квартал, скачайте сплит-форму, "
+            "затем загрузите файл кнопкой «Загрузить сплит-форму»."
+        )
 
     def _load_split_form(self):
         """Открывает диалог выбора файла и запускает загрузку в отдельном потоке."""
@@ -1744,6 +1764,25 @@ class SmetaMainWindow(QMainWindow):
             self._rebuild_with_sections()
             self._save_draft()
             self._update_table_from_rows()
+
+    def _show_startup_db_dialog(self):
+        """Показывает диалог выбора базы данных при запуске, если настройки недоступны.
+
+        Returns:
+            bool: True, если пользователь выбрал базу; False при отмене.
+        """
+        dlg = DatabaseStartupDialog()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        action, folder, name = dlg.get_result()
+        if not folder or not name:
+            return False
+
+        self.db_folder = folder
+        self.db_name = name
+        self._save_settings()
+        return True
 
     def _show_new_database_dialog(self):
         """Показывает диалог создания новой базы данных."""
@@ -2733,6 +2772,8 @@ class SmetaMainWindow(QMainWindow):
         Вызывается при инициализации главного окна до создания БД.
         Пути проверяются на доступность: если папка недоступна для записи,
         используется значение по умолчанию.
+        Устанавливает self._settings_db_valid = True, если файл настроек
+        существует и путь к базе данных доступен.
         """
         try:
             path = os.path.join(_get_base_dir(), SETTINGS_FILE)
@@ -2744,6 +2785,7 @@ class SmetaMainWindow(QMainWindow):
                 candidate = settings["db_folder"]
                 if _is_dir_writable(candidate):
                     self.db_folder = candidate
+                    self._settings_db_valid = True
                 else:
                     logger.warning("Папка БД из настроек недоступна: %s. Используется: %s",
                                    candidate, self.db_folder)

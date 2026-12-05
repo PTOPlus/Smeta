@@ -13,6 +13,88 @@ from PyQt6.QtWidgets import (
 )
 
 
+class DatabaseStartupDialog(QDialog):
+    """Диалог выбора базы данных при запуске, если настройки отсутствуют или путь недоступен."""
+
+    def __init__(self, parent=None):
+        """Строит диалог с двумя вариантами: создать новую базу или открыть существующую.
+
+        Args:
+            parent: Родительский виджет или None.
+        """
+        super().__init__(parent)
+        self.setWindowTitle("Настройка базы данных")
+        self.setFixedSize(480, 260)
+
+        layout = QVBoxLayout()
+        layout.setSpacing(16)
+
+        title = QLabel("База данных не найдена или путь к ней недоступен.")
+        title.setStyleSheet("font-size: 11pt; font-weight: bold;")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        desc = QLabel(
+            "Выберите действие:\n\n"
+            "• Создать новую базу данных в выбранном каталоге\n"
+            "• Открыть файл существующей базы данных (.db)"
+        )
+        desc.setStyleSheet("color: #555;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        layout.addStretch()
+
+        btn_row = QHBoxLayout()
+
+        self.btn_create = QPushButton("➕ Создать новую базу")
+        self.btn_create.setMinimumHeight(36)
+        self.btn_create.clicked.connect(self._on_create)
+
+        self.btn_open = QPushButton("📂 Открыть существующую")
+        self.btn_open.setMinimumHeight(36)
+        self.btn_open.clicked.connect(self._on_open)
+
+        btn_row.addWidget(self.btn_create)
+        btn_row.addWidget(self.btn_open)
+        layout.addLayout(btn_row)
+
+        self.setLayout(layout)
+
+        self._action = None
+        self._folder = None
+        self._name = None
+
+    def _on_create(self):
+        """Выбирает папку для создания новой базы данных."""
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку для новой базы данных")
+        if folder:
+            self._action = "create"
+            self._folder = folder
+            self._name = "smeta_db"
+            self.accept()
+
+    def _on_open(self):
+        """Выбирает существующий файл базы данных."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл базы данных", "", "База данных (*.db);;Все файлы (*)"
+        )
+        if path:
+            self._action = "open"
+            self._folder, filename = os.path.split(path)
+            self._name = os.path.splitext(filename)[0]
+            self.accept()
+
+    def get_result(self):
+        """Возвращает результат выбора пользователя.
+
+        Returns:
+            tuple[str|None, str|None, str|None]: (действие, папка, имя базы)
+            или (None, None, None) при отмене.
+        """
+        return (self._action, self._folder, self._name)
+
+
 class NewDatabaseDialog(QDialog):
     """Диалог создания новой базы данных или выбора существующей."""
 

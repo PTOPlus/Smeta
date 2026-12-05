@@ -16,3 +16,4 @@ images/
 .venv/
 .buildenv/
 .pytest_cache/
+*.pyc
