@@ -7,6 +7,7 @@ db_manager.py
 import atexit
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -20,6 +21,15 @@ logger = get_logger("db_manager")
 # Сколько резервных копий БД хранить (с меткой времени).
 BACKUP_KEEP = 5
 
+# Таймаут ожидания разблокировки БД (мс).
+BUSY_TIMEOUT_MS = 3000
+
+# Параметры повторного выполнения записи при блокировке БД другим процессом.
+# busy_timeout уже ждёт BUSY_TIMEOUT_MS на каждой попытке, поэтому число
+# повторов небольшим: иначе интерфейс «замирал» бы на десятки секунд.
+WRITE_MAX_RETRIES = 3
+WRITE_RETRY_DELAY = 0.2  # секунды, базовая задержка между попытками
+
 # Нормализованная структура БД (колонки для DataFrame-представления)
 WORKS_COLS = ['id', 'name', 'unit', 'price_1', 'price_2']
 MATERIALS_COLS = ['id', 'name', 'unit', 'price_1', 'price_2']
@@ -32,6 +42,59 @@ SPLIT_PRICES_COLS = ['id', 'code', 'name', 'unit', 'price_no_vat', 'price_vat',
 LEGACY_COLS = ['Работа', 'Ед_изм_раб', 'Материал', 'Ед_изм',
                'Расход_1', 'Цена_мат_1', 'Цена_раб_1',
                'Расход_2', 'Цена_мат_2', 'Цена_раб_2']
+
+
+def _sql_value(value):
+    """Приводит значение pandas/numpy к типу, который принимает sqlite3.
+
+    ``sqlite3`` не умеет привязывать ``numpy.int64`` («datatype mismatch»),
+    поэтому значения из DataFrame/Series конвертируются в обычные Python-типы.
+    """
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, int):
+        return int(value)
+    if hasattr(value, "item"):  # numpy scalar
+        try:
+            return value.item()
+        except (ValueError, AttributeError):
+            return value
+    return value
+
+
+def _is_network_path(path: str) -> bool:
+    """Определяет, расположен ли путь на сетевом ресурсе (UNC/сетевой диск).
+
+    WAL-режим SQLite плохо работает на сетевых файловых системах (SMB/NFS):
+    блокировки не гарантируются, возможна порча файла. При обнаружении сети
+    вызывающий код переключает журнал на ``DELETE``.
+
+    Args:
+        path (str): проверяемый путь (файл или папка).
+
+    Returns:
+        bool: True для UNC-пути (``\\\\server\\share``) или сетевого диска.
+    """
+    if not path:
+        return False
+    try:
+        norm = os.path.abspath(path)
+    except OSError:
+        return False
+    # UNC-путь: \\server\share\...
+    if norm.startswith("\\\\") or norm.startswith("//"):
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            drive = os.path.splitdrive(norm)[0]
+            if not drive:
+                return False
+            # DRIVE_REMOTE == 4
+            return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4
+        except Exception:
+            return False
+    return False
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -117,6 +180,25 @@ class DatabaseManager:
         self.work_materials_dirty = False
         self.split_prices_dirty = False
 
+        # Реестр ожидающих записи операций по каждой таблице.
+        # Позволяет писать на диск только реально изменённые строки, не
+        # перезаписывая чужие правки (многопользовательский режим на одном
+        # файле БД). Формат:
+        #   {'insert': {key: row_dict}, 'update': {key: row_dict},
+        #    'delete': set(keys)}
+        # Ключ — id для works/materials/split_prices, кортеж
+        # (work_id, material_id) для work_materials.
+        self._pending = {
+            'works': {'insert': {}, 'update': {}, 'delete': set()},
+            'materials': {'insert': {}, 'update': {}, 'delete': set()},
+            'work_materials': {'insert': {}, 'update': {}, 'delete': set()},
+            'split_prices': {'insert': {}, 'update': {}, 'delete': set()},
+        }
+
+        # Локальная копия счётчика изменений БД (meta.rev). Используется для
+        # обнаружения внешних изменений другим экземпляром программы.
+        self._local_rev = 0
+
         # Глубина пакета (batch): >0 — откладывать запись на диск
         self._batch_depth = 0
 
@@ -131,8 +213,23 @@ class DatabaseManager:
         self._materials_index = None
 
         # Подключаемся к SQLite
+        # ВАЖНО: connect() сразу создаёт файл, поэтому факт существования БД
+        # фиксируем ДО подключения — иначе миграция из Excel никогда не
+        # запускалась бы (файл .db уже «существует» пустым).
+        self._sqlite_existed = os.path.exists(self.sqlite_path)
         self.conn = sqlite3.connect(self.sqlite_path)
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        # Сетевое расположение: WAL на SMB/NFS ненадёжен — используем DELETE.
+        self.is_network_db = _is_network_path(self.sqlite_path)
+        if self.is_network_db:
+            logger.warning(
+                "База данных на сетевом ресурсе (%s): журнал переключён на DELETE, "
+                "WAL отключён. Возможна ограниченная параллельная работа.",
+                self.sqlite_path)
+            self.conn.execute("PRAGMA journal_mode=DELETE")
+        else:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
 
         # SQLite встроенная lower() НЕ обрабатывает Unicode (кириллицу).
@@ -153,8 +250,8 @@ class DatabaseManager:
             2. Иначе ищет legacy Excel-файл и выполняет миграцию.
             3. Если ничего не найдено — создаёт пустую базу данных.
         """
-        # 1. Если SQLite уже существует — просто загружаем данные
-        if os.path.exists(self.sqlite_path):
+        # 1. Если SQLite уже существовал — просто загружаем данные
+        if self._sqlite_existed:
             self._load_from_sqlite()
             return
 
@@ -215,6 +312,11 @@ class DatabaseManager:
                 group_name TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_works_name ON works(name);
             CREATE INDEX IF NOT EXISTS idx_materials_name ON materials(name);
             CREATE INDEX IF NOT EXISTS idx_wm_work ON work_materials(work_id);
@@ -270,6 +372,78 @@ class DatabaseManager:
         # Сброс кэшированных индексов — данные полностью перезаписаны
         self._works_index = None
         self._materials_index = None
+
+        # Считываем rev из meta — локальная копия счётчика изменений БД.
+        try:
+            row = self.conn.execute("SELECT value FROM meta WHERE key='rev'").fetchone()
+            self._local_rev = int(row[0]) if row else 0
+        except (sqlite3.OperationalError, ValueError):
+            self._local_rev = 0
+
+    def _bump_rev(self):
+        """Инкрементирует счётчик ревизий БД (meta.rev) и обновляет локальную копию.
+
+        Ошибка обновления счётчика не должна «ронять» уже сохранённые данные:
+        она логируется, а локальная копия остаётся прежней (другие экземпляры
+        просто не увидят это изменение до следующего обновления).
+        """
+        def _do():
+            try:
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('rev', '1') "
+                    "ON CONFLICT(key) DO UPDATE "
+                    "SET value = CAST(CAST(value AS INTEGER)+1 AS TEXT)")
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                self.conn.rollback()
+                raise
+
+        try:
+            self._execute_with_retry(_do)
+        except sqlite3.Error:
+            logger.exception("Не удалось обновить счётчик ревизий meta.rev")
+            return
+        rev = self._read_rev()
+        if rev > self._local_rev:
+            self._local_rev = rev
+
+    def check_external_changes(self) -> bool:
+        """Проверяет, менялась ли БД другим экземпляром программы.
+
+        Сравнивает счётчик ревизий в ``meta.rev`` с локальной копией.
+        Возвращает ``True``, если ревизия в БД больше — значит другой процесс
+        записал изменения.
+
+        Returns:
+            bool: True если есть внешние изменения.
+        """
+        return self._read_rev() > self._local_rev
+
+    def has_local_changes(self) -> bool:
+        """Есть ли незаписанные локальные изменения (pending реестр)."""
+        return self._has_pending()
+
+    def reload(self):
+        """Перезагружает все кэши из БД (для применения внешних изменений).
+
+        Сбрасывает реестр pending и dirty-флаги. После вызова кэши
+        полностью соответствуют актуальному состоянию базы данных.
+        """
+        self._clear_pending()
+        self._load_from_sqlite()
+
+    def _read_rev(self) -> int:
+        """Возвращает текущее значение meta.rev из БД."""
+        try:
+            row = self.conn.execute("SELECT value FROM meta WHERE key='rev'").fetchone()
+            return int(row[0]) if row else 0
+        except (sqlite3.OperationalError, ValueError):
+            return 0
+
+    @property
+    def rev(self) -> int:
+        """Счётчик ревизий БД (текущее значение meta.rev)."""
+        return self._local_rev
 
     def _migrate_from_excel(self):
         """Мигрирует данные из legacy Excel-файла в нормализованную структуру SQLite.
@@ -382,13 +556,15 @@ class DatabaseManager:
         """Создаёт резервную копию SQLite-базы с меткой времени и ротацией.
 
         Использует SQLite Backup API (корректно работает с открытым соединением
-        и режимом WAL). Хранится не более ``BACKUP_KEEP`` последних копий.
+        и режимом WAL). В имя копии включается имя пользователя, чтобы в общей
+        папке каждый экземпляр ротировал только СВОИ копии и не удалял чужие.
+        Хранится не более ``BACKUP_KEEP`` последних копий пользователя.
         """
         if not os.path.exists(self.sqlite_path):
             return
         try:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            bak_path = f"{self.sqlite_path}.{ts}.bak"
+            bak_path = f"{self._backup_prefix()}{ts}.bak"
             dst = sqlite3.connect(bak_path)
             try:
                 self.conn.backup(dst)
@@ -399,11 +575,26 @@ class DatabaseManager:
         except Exception:
             logger.exception("Не удалось создать резервную копию БД")
 
+    def _backup_prefix(self) -> str:
+        """Префикс имён резервных копий текущего пользователя."""
+        try:
+            import getpass
+            user = getpass.getuser()
+        except Exception:
+            user = os.environ.get("USERNAME") or os.environ.get("USER") or "default"
+        user = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in user)
+        return f"{self.sqlite_path}.{user}."
+
     def _prune_backups(self):
-        """Удаляет старые резервные копии, оставляя последние ``BACKUP_KEEP``."""
+        """Удаляет старые резервные копии ТЕКУЩЕГО пользователя.
+
+        В общих папках лежат копии разных пользователей. Ротация ограничена
+        собственным префиксом (``<db>.<user>.*.bak``), поэтому чужие копии и
+        legacy-копии без имени пользователя не удаляются.
+        """
         import glob
         try:
-            backups = sorted(glob.glob(self.sqlite_path + ".*.bak"))
+            backups = sorted(glob.glob(self._backup_prefix() + "*.bak"))
             for old in backups[:-BACKUP_KEEP]:
                 try:
                     os.remove(old)
@@ -412,218 +603,307 @@ class DatabaseManager:
         except Exception:
             logger.exception("Ошибка очистки старых резервных копий")
 
-    def _save_to_sqlite(self, force: bool = False):
-        """Сохраняет изменённые кэшированные данные в SQLite.
-        
-        Перед записью создаёт резервную копию существующего .db файла.
-        Отключает foreign keys на время перезаписи таблиц, затем включает обратно.
-        Сбрасывает все dirty-флаги после успешного сохранения.
-        
+    @staticmethod
+    def _append_row(df: pd.DataFrame, values: list) -> pd.DataFrame:
+        """Добавляет строку в конец DataFrame, гарантируя уникальную метку индекса.
+
+        После удалений (``df[df['id'] != x]``) метки индекса DataFrame имеют
+        пропуски. В этом случае ``df.loc[len(df)]`` попал бы в существующую
+        метку и ПЕРЕЗАПИСАЛ чужую строку вместо добавления новой. Поэтому при
+        обнаружении пропусков индекс нормализуется (RangeIndex).
+
         Args:
-            force (bool): записать все таблицы независимо от dirty-флагов
+            df (pd.DataFrame): таблица-кэш.
+            values (list): значения новой строки в порядке колонок.
+
+        Returns:
+            pd.DataFrame: таблица с добавленной строкой.
+        """
+        if len(df) and df.index[-1] != len(df) - 1:
+            df = df.reset_index(drop=True)
+        df.loc[len(df)] = values
+        return df
+
+    def _has_pending(self) -> bool:
+        """Возвращает True, если есть незаписанные операции в реестре."""
+        return any(p['insert'] or p['update'] or p['delete']
+                   for p in self._pending.values())
+
+    def _clear_pending(self):
+        """Очищает реестр ожидающих операций после успешной записи."""
+        for p in self._pending.values():
+            p['insert'].clear()
+            p['update'].clear()
+            p['delete'].clear()
+
+    def _register_insert(self, table: str, key, row: dict):
+        """Регистрирует вставку строки в реестре ожидающих операций."""
+        p = self._pending[table]
+        p['delete'].discard(key)
+        p['insert'][key] = row
+
+    def _register_update(self, table: str, key, row: dict):
+        """Регистрирует обновление строки (или вставку, если она ещё не записана)."""
+        p = self._pending[table]
+        if key in p['insert']:
+            p['insert'][key] = row
+        else:
+            p['update'][key] = row
+
+    def _register_delete(self, table: str, key):
+        """Регистрирует удаление строки по ключу."""
+        p = self._pending[table]
+        p['insert'].pop(key, None)
+        p['update'].pop(key, None)
+        p['delete'].add(key)
+
+    def _drop_pending_links_for_work(self, work_id: int):
+        """Убирает из реестра связи, относящиеся к указанной работе."""
+        p = self._pending['work_materials']
+        for store in (p['insert'], p['update']):
+            for k in [k for k in store if k[0] == work_id]:
+                del store[k]
+        p['delete'] = {k for k in p['delete'] if k[0] != work_id}
+
+    def _cache_row_dict(self, cache: Optional[pd.DataFrame], key, key_col):
+        """Возвращает строку кэша как dict по значению ключевой колонки."""
+        if cache is None or cache.empty:
+            return None
+        m = cache[cache[key_col] == key]
+        if m.empty:
+            return None
+        row = m.iloc[0]
+        return {c: row[c] for c in cache.columns}
+
+    def _insert_row_get_id(self, table: str, row: dict) -> int:
+        """Немедленно вставляет строку без id и возвращает сгенерированный SQLite id.
+
+        Используется вместо ручного ``cache['id'].max() + 1``: id генерирует
+        сама SQLite (lastrowid), поэтому параллельная вставка из другого
+        процесса не приводит к конфликту первичного ключа.
+        """
+        cols = list(row.keys())
+        placeholders = ",".join("?" * len(cols))
+        sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders})"
+        cur = self.conn.execute(sql, [_sql_value(row[c]) for c in cols])
+        return int(cur.lastrowid)
+
+    def _execute_with_retry(self, func, *args, **kwargs):
+        """Выполняет операцию записи с повтором при блокировке БД.
+
+        В многопользовательском режиме (несколько экземпляров программы на
+        одном файле БД) запись может временно упасть с ``sqlite3.OperationalError``
+        «database is locked», пока другой процесс держит блокировку. ``busy_timeout``
+        покрывает большинство случаев, но для гарантии операция повторяется
+        несколько раз с нарастающей задержкой.
+
+        Args:
+            func (callable): операция записи (функция без аргументов или с ними).
+            *args: позиционные аргументы ``func``.
+            **kwargs: именованные аргументы ``func``.
+
+        Returns:
+            Результат ``func``.
+
+        Raises:
+            sqlite3.OperationalError: если запись не удалась после всех попыток
+                или ошибка не связана с блокировкой.
+        """
+        last_exc = None
+        for attempt in range(WRITE_MAX_RETRIES):
+            try:
+                return func(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    raise
+                last_exc = exc
+                delay = WRITE_RETRY_DELAY * (attempt + 1)
+                logger.warning(
+                    "БД заблокирована (попытка %d/%d), повтор через %.2f с: %s",
+                    attempt + 1, WRITE_MAX_RETRIES, delay, exc)
+                time.sleep(delay)
+        logger.error("Запись в БД не удалась после %d попыток: %s",
+                     WRITE_MAX_RETRIES, last_exc)
+        raise last_exc
+
+    def _save_to_sqlite(self, force: bool = False):
+        """Сохраняет изменения в SQLite, применяя реестр ожидающих операций.
+
+        В обычном режиме пишется только зарегистрированная дельта (изменённые
+        строки), а не вся таблица — это исключает затирание правок других
+        пользователей при многопользовательской работе с одним файлом БД.
+        При ``force=True`` (создание/миграция базы) выполняется полная запись
+        кэшей.
+
+        Запись оборачивается в ``BEGIN IMMEDIATE``, чтобы захватить блокировку
+        записи заранее и не получить ``SQLITE_BUSY`` на середине транзакции.
+        ``PRAGMA foreign_keys`` меняется вне транзакции (SQLite игнорирует его
+        внутри активной транзакции).
+
+        Args:
+            force (bool): записать все таблицы независимо от реестра
                 (используется при создании и миграции базы).
         """
         os.makedirs(self.db_folder, exist_ok=True)
 
-        # Бэкап — только при force (создание/миграция) или при явном flush() на выходе. 
-        # Одиночное удаление/добавление не должно плодить .bak на каждое действие. 
-        if force: 
+        # Бэкап — только при force (создание/миграция) или при явном flush()
+        # на выходе. Одиночное удаление/добавление не должно плодить .bak.
+        if force:
             self._backup_database()
 
         self._create_tables()
 
-        # ВАЖНО: отключаем foreign keys для корректной замены таблиц
-        self.conn.execute("PRAGMA foreign_keys=OFF")
+        # Запоминаем были ли установлены dirty-флаги (для _dirty_since_backup).
+        had_dirty = (self.works_dirty or self.materials_dirty
+                     or self.work_materials_dirty or self.split_prices_dirty)
+        has_pending = self._has_pending()
+        has_work = force or has_pending
 
-        def write_table(cache, table_name, columns):
-            """Пишет только dirty-таблицу: INSERT новых, UPDATE изменённых, DELETE удалённых.
-
-            Раньше здесь была полная перезапись (`to_sql(if_exists='replace')`),
-            из-за чего при добавлении одной работы переписывались и 47k строк
-            `split_prices`. Теперь дельта считается по первичному ключу, а для
-            таблиц с составным ключом (`work_materials`) используется отдельный
-            `_upsert_composite`.
-            """
-            if cache is None:
-                return
-            # Первичный ключ по имени таблицы — не хардкодить в 4 местах
-            key_map = {
-                "works": "id",
-                "materials": "id",
-                "work_materials": ("work_id", "material_id"),
-                "split_prices": "id",
-            }
-            key = key_map.get(table_name, "id")
-            if isinstance(key, tuple):
-                self._upsert_composite(cache, table_name, key)
-            else:
-                self._upsert_table(cache, table_name, key)
-
-        try:
-            if force or self.works_dirty:
-                write_table(self.works_cache, 'works', WORKS_COLS)
-
-            if force or self.materials_dirty:
-                write_table(self.materials_cache, 'materials', MATERIALS_COLS)
-
-            if force or self.work_materials_dirty:
-                write_table(self.work_materials_cache, 'work_materials', WORK_MATERIALS_COLS)
-
-            if force or self.split_prices_dirty:
-                write_table(self.split_prices_cache, 'split_prices', SPLIT_PRICES_COLS)
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON")
-
+        # Фиксируем все незафиксированные изменения (в т.ч. немедленные вставки
+        # из add_work/add_material/add_split_price через lastrowid).
         self.conn.commit()
 
-        # Если была запись (dirty-флаги были выставлены) — отмечаем, что
-        # с момента последнего бэкапа данные менялись. flush() на выходе
-        # создаст резервную копию один раз.
-        if (self.works_dirty or self.materials_dirty
-                or self.work_materials_dirty or self.split_prices_dirty):
-            self._dirty_since_backup = True
+        if not has_work:
+            # Нет pending и не force — коммит выше зафиксировал немедленные
+            # вставки. Отмечаем запись и сбрасываем флаги.
+            if had_dirty:
+                self._dirty_since_backup = True
+                self._bump_rev()
+            self._clear_pending()
+            self.works_dirty = False
+            self.materials_dirty = False
+            self.work_materials_dirty = False
+            self.split_prices_dirty = False
+            return
 
+        # BEGIN IMMEDIATE — вне транзакции (после commit).
+        if force:
+            self.conn.execute("PRAGMA foreign_keys=OFF")
+
+        def _write():
+            if force:
+                self._write_all_tables()
+            else:
+                self._apply_pending()
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._execute_with_retry(_write)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+        finally:
+            if force:
+                self.conn.execute("PRAGMA foreign_keys=ON")
+
+        # Была реальная запись — отмечаем для flush().
+        self._dirty_since_backup = True
+        self._bump_rev()
+
+        self._clear_pending()
         self.works_dirty = False
         self.materials_dirty = False
         self.work_materials_dirty = False
         self.split_prices_dirty = False
 
-    def _delete_rows_by_key(self, table_name: str, key_col: str, keys: list):
-        """Точечно удаляет строки таблицы по списку значений первичного ключа.""" 
-        if not keys: 
-            return 
-        placeholders = ",".join("?" * len(keys)) 
-        self.conn.execute( f"DELETE FROM {table_name} WHERE {key_col} IN ({placeholders})", keys, ) 
-    
-    def _upsert_table(self, cache: pd.DataFrame, table_name: str, key_col: str):
-        """Синхронизирует таблицу SQLite с кэшем целиком дельтой.
+    def _apply_pending(self):
+        """Применяет реестр ожидающих операций к SQLite (дельта-запись).
 
-        В отличие от наивно-дельтового подхода (только INSERT новых и DELETE
-        удалённых) здесь обрабатываются и ИЗМЕНЁННЫЕ строки: для каждого id,
-        присутствующего и в кэше, и в таблице, сравнивается содержимое и при
-        расхождении выполняется UPDATE. Без этого правки цен/названий
-        (`update_work`, `update_material`) терялись при перезаписи.
-
-        Args:
-            cache (pd.DataFrame): актуальное состояние таблицы в памяти.
-            table_name (str): имя таблицы SQLite.
-            key_col (str): имя первичного ключа.
+        Для каждой таблицы сначала выполняются DELETE, затем UPDATE, затем
+        INSERT (``INSERT ... ON CONFLICT DO UPDATE`` — upsert, безопасный при
+        повторной записи той же строки).
         """
-        self.conn.commit()  # закрываем висящую транзакцию перед чтением
-
-        cols = [c for c in cache.columns if c != key_col] if cache is not None else []
-
-        if cache is None or cache.empty:
-            # Кэш пуст — чистим таблицу (пользователь очистил справочник)
-            self.conn.execute(f"DELETE FROM {table_name}")
-            return
-
-        # Что есть в БД сейчас — читаем все колонки, чтобы корректно
-        # обнаружить изменённые строки (сравнение по значениям, а не по id)
-        try:
-            existing = pd.read_sql_query(f"SELECT * FROM {table_name}", self.conn)
-        except sqlite3.Error:
-            logger.exception("Не удалось прочитать %s для синхронизации", table_name)
-            existing = pd.DataFrame(columns=[key_col] + cols)
-
-        existing_keys = set(existing[key_col].tolist()) if not existing.empty else set()
-        cache_keys = set(cache[key_col].tolist())
-
-        removed_keys = existing_keys - cache_keys
-        new_keys = cache_keys - existing_keys
-
-        if removed_keys:
-            self._delete_rows_by_key(table_name, key_col, list(removed_keys))
-
-        # Изменённые — id присутствуют везде, но значения колонок различаются
-        changed_keys = set()
-        if existing.empty or not cols:
-            common = set()
-        else:
-            common = existing_keys & cache_keys
-            if common:
-                cmp_cols = [c for c in cols if c in existing.columns]
-                ex = existing[existing[key_col].isin(common)][[key_col] + cmp_cols]
-                ca = cache[cache[key_col].isin(common)][[key_col] + cmp_cols]
-                merged = ex.merge(ca, on=key_col, suffixes=('_db', '_new'), how='inner')
-                for c in cmp_cols:
-                    db_vals = merged[f'{c}_db']
-                    new_vals = merged[f'{c}_new']
-                    diff = ~((db_vals == new_vals) | (db_vals.isna() & new_vals.isna()))
-                    if diff.any():
-                        changed_keys.update(merged.loc[diff, key_col].tolist())
-
-        if new_keys or changed_keys:
-            touched = cache[cache[key_col].isin(new_keys | changed_keys)]
-            if not touched.empty:
-                placeholders = ",".join("?" * len(touched.columns))
-                col_list = ",".join(touched.columns)
-                rows = [tuple(r) for r in touched.itertuples(index=False, name=None)]
-                # INSERT OR REPLACE перекрывает и новые, и изменённые строки
+        # Сначала удаления — чтобы вставка с тем же id (переиспользование) не
+        # конфликтовала, и чтобы каскад FK сработал корректно.
+        for table, key_cols in (
+                ('works', ('id',)), ('materials', ('id',)),
+                ('split_prices', ('id',)),
+                ('work_materials', ('work_id', 'material_id'))):
+            deletes = self._pending[table]['delete']
+            if not deletes:
+                continue
+            where = " AND ".join(f"{c}=?" for c in key_cols)
+            if len(key_cols) == 1:
                 self.conn.executemany(
-                    f"INSERT OR REPLACE INTO {table_name} ({col_list}) VALUES ({placeholders})",
-                    rows,
-                )
+                    f"DELETE FROM {table} WHERE {where}",
+                    [(k,) for k in deletes])
+            else:
+                self.conn.executemany(
+                    f"DELETE FROM {table} WHERE {where}", list(deletes))
 
-    def _upsert_composite(self, cache: pd.DataFrame, table_name: str, keys: tuple):
-        """Синхронизирует таблицу с составным первичным ключом (work_materials).
+        # Обновления существующих строк.
+        for table, key_cols in (
+                ('works', ('id',)), ('materials', ('id',)),
+                ('split_prices', ('id',)),
+                ('work_materials', ('work_id', 'material_id'))):
+            updates = self._pending[table]['update']
+            if not updates:
+                continue
+            for key, row in updates.items():
+                set_cols = [c for c in row.keys() if c not in key_cols]
+                if not set_cols:
+                    continue
+                set_clause = ",".join(f"{c}=?" for c in set_cols)
+                vals = [_sql_value(row[c]) for c in set_cols]
+                key_vals = [_sql_value(key)] if len(key_cols) == 1 else [_sql_value(k) for k in key]
+                self.conn.execute(
+                    f"UPDATE {table} SET {set_clause} WHERE " +
+                    " AND ".join(f"{c}=?" for c in key_cols),
+                    vals + key_vals)
 
-        Обрабатывает новые, изменённые и удалённые связи. Сравнение идёт по
-        составному ключу (work_id, material_id), поэтому изменение нормы
-        расхода существующей связи попадает в SQLite, а не теряется.
+        # Вставки (upsert). Для works/materials/split_prices id генерируется
+        # заранее через lastrowid, поэтому вставка обычно приходит с id;
+        # ON CONFLICT защищает от повторной записи той же строки.
+        for table, key_cols in (
+                ('works', ('id',)), ('materials', ('id',)),
+                ('split_prices', ('id',)),
+                ('work_materials', ('work_id', 'material_id'))):
+            inserts = self._pending[table]['insert']
+            if not inserts:
+                continue
+            for key, row in inserts.items():
+                cols = list(row.keys())
+                placeholders = ",".join("?" * len(cols))
+                col_list = ",".join(cols)
+                upd_cols = [c for c in cols if c not in key_cols]
+                conflict = ",".join(key_cols)
+                if upd_cols:
+                    do_update = (" DO UPDATE SET " +
+                                 ",".join(f"{c}=excluded.{c}" for c in upd_cols))
+                else:
+                    do_update = " DO NOTHING"
+                self.conn.execute(
+                    f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})"
+                    f" ON CONFLICT({conflict}){do_update}",
+                    [_sql_value(row[c]) for c in cols])
 
-        Args:
-            cache (pd.DataFrame): актуальное состояние связей в памяти.
-            table_name (str): имя таблицы SQLite.
-            keys (tuple): пара имён колонок составного ключа.
+    def _write_all_tables(self):
+        """Полностью перезаписывает таблицы из кэшей (для force-режима).
+
+        Используется только при создании пустой базы и миграции из Excel,
+        когда реестр pending не заполнялся.
         """
-        self.conn.commit()
-
-        if cache is None or cache.empty:
-            self.conn.execute(f"DELETE FROM {table_name}")
-            return
-
-        try:
-            existing = pd.read_sql_query(f"SELECT * FROM {table_name}", self.conn)
-        except sqlite3.Error:
-            logger.exception("Не удалось прочитать %s для синхронизации", table_name)
-            existing = pd.DataFrame(columns=list(cache.columns))
-
-        key_list = list(keys)
-        ex_pairs = set(zip(existing[keys[0]], existing[keys[1]])) if not existing.empty else set()
-        ca_pairs = set(zip(cache[keys[0]], cache[keys[1]]))
-
-        removed = ex_pairs - ca_pairs
-        if removed:
+        # Порядок удаления учитывает FK, даже если они временно выключены.
+        self.conn.execute("DELETE FROM work_materials")
+        self.conn.execute("DELETE FROM works")
+        self.conn.execute("DELETE FROM materials")
+        self.conn.execute("DELETE FROM split_prices")
+        for cache, table in (
+                (self.works_cache, 'works'),
+                (self.materials_cache, 'materials'),
+                (self.work_materials_cache, 'work_materials'),
+                (self.split_prices_cache, 'split_prices')):
+            if cache is None or cache.empty:
+                continue
+            col_list = ",".join(cache.columns)
+            placeholders = ",".join("?" * len(cache.columns))
             self.conn.executemany(
-                f"DELETE FROM {table_name} WHERE {keys[0]}=? AND {keys[1]}=?",
-                list(removed),
-            )
-
-        new_pairs = ca_pairs - ex_pairs
-
-        # Изменённые: ключ есть с обеих сторон, но значения колонок различаются
-        changed_pairs = set()
-        val_cols = [c for c in cache.columns if c not in keys]
-        if val_cols and (ex_pairs & ca_pairs):
-            ex_m = existing.merge(cache, on=key_list, suffixes=('_db', '_new'), how='inner')
-            for c in val_cols:
-                db_v, new_v = ex_m[f'{c}_db'], ex_m[f'{c}_new']
-                diff = ~((db_v == new_v) | (db_v.isna() & new_v.isna()))
-                if diff.any():
-                    changed_pairs.update(zip(ex_m.loc[diff, keys[0]], ex_m.loc[diff, keys[1]]))
-
-        write_pairs = new_pairs | changed_pairs
-        if write_pairs:
-            mask = list(zip(cache[keys[0]], cache[keys[1]]))
-            sub = cache[[p in write_pairs for p in mask]]
-            if not sub.empty:
-                placeholders = ",".join("?" * len(sub.columns))
-                col_list = ",".join(sub.columns)
-                self.conn.executemany(
-                    f"INSERT OR REPLACE INTO {table_name} ({col_list}) VALUES ({placeholders})",
-                    [tuple(r) for r in sub.itertuples(index=False, name=None)],
-                )
+                f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})",
+                [tuple(_sql_value(v) for v in r)
+                 for r in cache.itertuples(index=False, name=None)])
 
     def _persist(self):
         """Немедленно записывает изменённые кэши в SQLite (сквозная запись).
@@ -727,23 +1007,25 @@ class DatabaseManager:
         return index
 
     def add_work(self, name: str, unit: str, price_1: float, price_2: float) -> int:
-        """Добавляет новую работу в кэш и помечает его как изменённый.
-        
-        Использует df.loc[len(df)] для O(1) вставки без копирования DataFrame.
-        
+        """Добавляет новую работу, генерируя id средствами SQLite (lastrowid).
+
+        Строка вставляется в SQLite немедленно без явного id, поэтому id
+        назначает сама БД — это исключает конфликт первичного ключа при
+        параллельной вставке из другого процесса.
+
         Args:
             name (str): название работы.
             unit (str): единица измерения.
             price_1 (float): цена варианта 1.
             price_2 (float): цена варианта 2.
-            
+
         Returns:
             int: id вновь созданной работы.
         """
-        new_id = int(self.works_cache['id'].max()) + 1 if not self.works_cache.empty else 1
-        self.works_cache.loc[len(self.works_cache)] = [
-            new_id, name, unit, price_1, price_2
-        ]
+        row = {'name': name, 'unit': unit, 'price_1': price_1, 'price_2': price_2}
+        new_id = self._execute_with_retry(self._insert_row_get_id, 'works', row)
+        self.works_cache = self._append_row(
+            self.works_cache, [new_id, name, unit, price_1, price_2])
         self.works_dirty = True
         self._works_index = None
         self._persist()
@@ -751,7 +1033,7 @@ class DatabaseManager:
 
     def update_work(self, work_id: int, **kwargs):
         """Обновляет поля работы по её id.
-        
+
         Args:
             work_id (int): id работы для обновления.
             **kwargs: словари с полями для обновления (key, value).
@@ -760,20 +1042,28 @@ class DatabaseManager:
         for key, value in kwargs.items():
             if key in WORKS_COLS:
                 self.works_cache.loc[mask, key] = value
+        row = self._cache_row_dict(self.works_cache, work_id, 'id')
+        if row is not None:
+            self._register_update('works', int(work_id), row)
         self.works_dirty = True
         self._works_index = None
         self._persist()
 
     def delete_work(self, work_id: int):
         """Удаляет работу и все её связи из кэша.
-        
+
+        Удаление связей в SQLite выполняется каскадом FK (``ON DELETE CASCADE``),
+        поэтому в реестре регистрируется только удаление самой работы.
+
         Args:
             work_id (int): id работы для удаления.
         """
-        self.works_cache = self.works_cache[self.works_cache['id'] != work_id] 
-        self.work_materials_cache = self.work_materials_cache[ 
-            self.work_materials_cache['work_id'] != work_id] 
-        self.works_dirty = True 
+        self.works_cache = self.works_cache[self.works_cache['id'] != work_id]
+        self.work_materials_cache = self.work_materials_cache[
+            self.work_materials_cache['work_id'] != work_id]
+        self._register_delete('works', int(work_id))
+        self._drop_pending_links_for_work(int(work_id))
+        self.works_dirty = True
         self.work_materials_dirty = True
         self._works_index = None
         self._persist()
@@ -808,23 +1098,25 @@ class DatabaseManager:
         return self.materials_cache.iloc[pos] if pos is not None else None
 
     def add_material(self, name: str, unit: str, price_1: float, price_2: float) -> int:
-        """Добавляет новый материал в кэш и помечает его как изменённый.
-        
-        Использует df.loc[len(df)] для O(1) вставки без копирования DataFrame.
-        
+        """Добавляет новый материал, генерируя id средствами SQLite (lastrowid).
+
+        Строка вставляется в SQLite немедленно без явного id, поэтому id
+        назначает сама БД — это исключает конфликт первичного ключа при
+        параллельной вставке из другого процесса.
+
         Args:
             name (str): название материала.
             unit (str): единица измерения.
             price_1 (float): цена варианта 1.
             price_2 (float): цена варианта 2.
-            
+
         Returns:
             int: id вновь созданного материала.
         """
-        new_id = int(self.materials_cache['id'].max()) + 1 if not self.materials_cache.empty else 1
-        self.materials_cache.loc[len(self.materials_cache)] = [
-            new_id, name, unit, price_1, price_2
-        ]
+        row = {'name': name, 'unit': unit, 'price_1': price_1, 'price_2': price_2}
+        new_id = self._execute_with_retry(self._insert_row_get_id, 'materials', row)
+        self.materials_cache = self._append_row(
+            self.materials_cache, [new_id, name, unit, price_1, price_2])
         self.materials_dirty = True
         self._materials_index = None
         self._persist()
@@ -832,7 +1124,7 @@ class DatabaseManager:
 
     def update_material(self, material_id: int, **kwargs):
         """Обновляет поля материала по его id.
-        
+
         Args:
             material_id (int): id материала для обновления.
             **kwargs: словари с полями для обновления (key, value).
@@ -841,27 +1133,44 @@ class DatabaseManager:
         for key, value in kwargs.items():
             if key in MATERIALS_COLS:
                 self.materials_cache.loc[mask, key] = value
+        row = self._cache_row_dict(self.materials_cache, material_id, 'id')
+        if row is not None:
+            self._register_update('materials', int(material_id), row)
         self.materials_dirty = True
         self._materials_index = None
         self._persist()
 
     def delete_material(self, material_id: int):
         """Удаляет материал и все его связи из кэша.
-        
+
+        Удаление связей в SQLite выполняется каскадом FK (``ON DELETE CASCADE``),
+        поэтому в реестре регистрируется только удаление самого материала.
+
         Args:
             material_id (int): id материала для удаления.
         """
-        self.materials_cache = self.materials_cache[ 
-            self.materials_cache['id'] != material_id] 
-        self.work_materials_cache = self.work_materials_cache[ 
-            self.work_materials_cache['material_id'] != material_id] 
-        self.materials_dirty = True 
+        self.materials_cache = self.materials_cache[
+            self.materials_cache['id'] != material_id]
+        self.work_materials_cache = self.work_materials_cache[
+            self.work_materials_cache['material_id'] != material_id]
+        self._register_delete('materials', int(material_id))
+        # Убираем из реестра связи этого материала (каскад удалит их в БД).
+        p = self._pending['work_materials']
+        for store in (p['insert'], p['update']):
+            for k in [k for k in store if k[1] == material_id]:
+                del store[k]
+        p['delete'] = {k for k in p['delete'] if k[1] != material_id}
+        self.materials_dirty = True
         self.work_materials_dirty = True
         self._materials_index = None
         self._persist()
 
     def upsert_materials_bulk(self, items: list) -> tuple:
         """Пакетно добавляет или обновляет материалы (без зависания на больших объёмах).
+
+        Новые материалы вставляются с id, сгенерированным SQLite (lastrowid),
+        поэтому параллельные вставки из другого процесса не конфликтуют.
+        Изменённые материалы регистрируются в реестре для дельта-записи.
 
         Args:
             items (list[dict]): список записей с ключами name, unit, price_1, price_2.
@@ -884,9 +1193,8 @@ class DatabaseManager:
                 if n not in existing:
                     existing[n] = int(ids[pos])
 
-        new_id = int(df['id'].max()) + 1 if not df.empty else 1
-        to_add = []
-        updates = {}
+        added = 0
+        updated = 0
 
         for it in items:
             name = str(it.get('name', '')).strip()
@@ -896,33 +1204,29 @@ class DatabaseManager:
             p1 = float(it.get('price_1', 0.0) or 0.0)
             p2 = float(it.get('price_2', 0.0) or 0.0)
             if name in existing:
-                updates[existing[name]] = (unit, p1, p2)
-            else:
-                existing[name] = new_id
-                to_add.append({
-                    'id': new_id, 'name': name, 'unit': unit,
+                mid = existing[name]
+                mask = df['id'] == mid
+                df.loc[mask, 'unit'] = unit
+                df.loc[mask, 'price_1'] = p1
+                df.loc[mask, 'price_2'] = p2
+                self._register_update('materials', int(mid), {
+                    'id': int(mid), 'name': name, 'unit': unit,
                     'price_1': p1, 'price_2': p2,
                 })
-                new_id += 1
-
-        if updates:
-            upd = pd.DataFrame([
-                {'id': mid, 'unit': vals[0], 'price_1': vals[1], 'price_2': vals[2]}
-                for mid, vals in updates.items()
-            ]).set_index('id')
-            base = df.set_index('id')
-            base.update(upd)
-            self.materials_cache = base.reset_index()[MATERIALS_COLS]
-            df = self.materials_cache
-
-        if to_add:
-            self.materials_cache = pd.concat(
-                [df, pd.DataFrame(to_add, columns=MATERIALS_COLS)], ignore_index=True)
+                updated += 1
+            else:
+                row = {'name': name, 'unit': unit, 'price_1': p1, 'price_2': p2}
+                new_id = self._execute_with_retry(
+                    self._insert_row_get_id, 'materials', row)
+                df = self._append_row(df, [new_id, name, unit, p1, p2])
+                self.materials_cache = df
+                existing[name] = new_id
+                added += 1
 
         self.materials_dirty = True
         self._materials_index = None
         self._persist()
-        return len(to_add), len(updates)
+        return added, updated
 
     # -------------------------------------------------------------------------
     # Методы для работы со связями
@@ -960,9 +1264,10 @@ class DatabaseManager:
 
     def add_work_material_link(self, work_id: int, material_id: int, consumption_1: float, consumption_2: float, round_up: bool = False):
         """Добавляет или обновляет связь между работой и материалом.
-        
-        Если связь уже существует — обновляет нормы расхода. Иначе создаёт новую.
-        
+
+        Если связь уже существует — обновляет нормы расхода. Иначе создаёт новую
+        (регистрируется как вставка в реестр pending).
+
         Args:
             work_id (int): id работы.
             material_id (int): id материала.
@@ -970,16 +1275,24 @@ class DatabaseManager:
             consumption_2 (float): норма расхода варианта 2.
             round_up (bool): округлять объём вверх до целого.
         """
-        mask = (self.work_materials_cache['work_id'] == work_id) & (self.work_materials_cache['material_id'] == material_id)
+        row = {
+            'work_id': int(work_id), 'material_id': int(material_id),
+            'consumption_1': consumption_1, 'consumption_2': consumption_2,
+            'round_up': int(round_up),
+        }
+        mask = (self.work_materials_cache['work_id'] == work_id) & (
+            self.work_materials_cache['material_id'] == material_id)
 
         if mask.any():
             self.work_materials_cache.loc[mask, 'consumption_1'] = consumption_1
             self.work_materials_cache.loc[mask, 'consumption_2'] = consumption_2
             self.work_materials_cache.loc[mask, 'round_up'] = int(round_up)
+            self._register_update('work_materials', (row['work_id'], row['material_id']), row)
         else:
-            self.work_materials_cache.loc[len(self.work_materials_cache)] = [
-                work_id, material_id, consumption_1, consumption_2, int(round_up)
-            ]
+            self.work_materials_cache = self._append_row(
+                self.work_materials_cache,
+                [work_id, material_id, consumption_1, consumption_2, int(round_up)])
+            self._register_insert('work_materials', (row['work_id'], row['material_id']), row)
 
         self.work_materials_dirty = True
         self._persist()
@@ -1001,26 +1314,31 @@ class DatabaseManager:
 
     def remove_work_material_link(self, work_id: int, material_id: int):
         """Удаляет связь между конкретной работой и материалом.
-        
+
         Args:
             work_id (int): id работы.
             material_id (int): id материала.
         """
         mask = (self.work_materials_cache['work_id'] == work_id) & (self.work_materials_cache['material_id'] == material_id)
         self.work_materials_cache = self.work_materials_cache[~mask]
+        self._register_delete('work_materials', (int(work_id), int(material_id)))
         self.work_materials_dirty = True
         self._persist()
 
     def delete_work_material_links_by_work(self, work_id: int):
         """Удаляет ВСЕ связи материалов для указанной работы.
-        
+
         Используется при редактировании работы — сначала удаляются старые
         связи, затем создаются новые.
-        
+
         Args:
             work_id (int): id работы, связи которой нужно удалить.
         """
+        links = self.work_materials_cache[self.work_materials_cache['work_id'] == work_id]
+        keys = [(int(r['work_id']), int(r['material_id'])) for _, r in links.iterrows()]
         self.work_materials_cache = self.work_materials_cache[self.work_materials_cache['work_id'] != work_id]
+        for k in keys:
+            self._register_delete('work_materials', k)
         self.work_materials_dirty = True
         self._persist()
 
@@ -1051,6 +1369,10 @@ class DatabaseManager:
     def set_split_prices(self, records: list) -> int:
         """Полностью заменяет справочник цен записями из сплит-формы.
 
+        Используется редко (основной путь — инкрементальное обновление).
+        Регистрация идёт через реестр pending: сначала удаляются все текущие
+        позиции, затем вставляются новые с id, сгенерированным SQLite.
+
         Args:
             records (list[dict]): список записей с ключами code, name, unit,
                 price_no_vat, price_vat, kind, group_code, group_name.
@@ -1058,12 +1380,20 @@ class DatabaseManager:
         Returns:
             int: количество записей, загруженных в справочник.
         """
+        if self.split_prices_cache is not None and not self.split_prices_cache.empty:
+            for rid in self.split_prices_cache['id'].astype(int).tolist():
+                self._register_delete('split_prices', int(rid))
+
         if records:
             df = pd.DataFrame(records)
-            df.insert(0, 'id', range(1, len(df) + 1))
             for col in SPLIT_PRICES_COLS:
                 if col not in df.columns:
                     df[col] = 0.0 if col in ('price_no_vat', 'price_vat') else ''
+            df = df[[c for c in SPLIT_PRICES_COLS if c != 'id']].copy()
+            real_ids = [self._execute_with_retry(
+                self._insert_row_get_id, 'split_prices', rec)
+                for rec in df.to_dict('records')]
+            df.insert(0, 'id', real_ids)
             self.split_prices_cache = df[SPLIT_PRICES_COLS].copy()
         else:
             self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
@@ -1074,11 +1404,10 @@ class DatabaseManager:
         """Инкрементально обновляет справочник цен из сплит-формы.
 
         Сравнивает записи по уникальному полю ``code``: добавляет новые
-        позиции, обновляет изменённые, удаляет отсутствующие в файле.
-        Пересчитывает ``id`` после обновлений.
-
-        Реализация векторизована (без цикла по записям): для 47k строк
-        обновление занимает доли секунды вместо минут.
+        позиции (id генерирует SQLite), обновляет изменённые (сохраняя id) и
+        удаляет отсутствующие в файле. Изменения регистрируются в реестре
+        pending и пишутся на диск дельтой (см. ``save_split_prices_now``),
+        а не полной перезаписью таблицы.
 
         Args:
             records (list[dict]): новые записи из сплит-формы с ключами
@@ -1090,9 +1419,6 @@ class DatabaseManager:
         """
         if self.split_prices_cache is None:
             self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
-
-        update_cols = ('name', 'unit', 'price_no_vat', 'price_vat',
-                       'kind', 'group_code', 'group_name')
 
         # --- Нормализуем существующий кэш ---
         existing = self.split_prices_cache.copy()
@@ -1116,17 +1442,31 @@ class DatabaseManager:
 
         incoming_codes = set(inc['code'])
 
-        # --- Оставляем только существующие записи, чей код есть во входящих ---
+        # --- Определяем удалённые коды (есть в кэше, нет во входящих) ---
         if existing.empty:
-            kept = existing.copy()
+            removed_ids = []
             removed_count = 0
+            kept = existing.copy()
         else:
-            mask_keep = existing['code'].isin(incoming_codes)
-            removed_count = int((~mask_keep).sum())
-            kept = existing[mask_keep].copy()
-        kept = kept.drop_duplicates('code', keep='first')
+            mask_remove = ~existing['code'].isin(incoming_codes)
+            removed_ids = existing.loc[mask_remove, 'id'].astype(int).tolist()
+            removed_count = len(removed_ids)
+            kept = existing[~mask_remove].copy()
+        # Дубликаты кода: в БД остаётся одна запись, лишние удаляются.
+        dedup = kept.drop_duplicates('code', keep='first')
+        if len(dedup) != len(kept):
+            lost = set(kept['id'].astype(int)) - set(dedup['id'].astype(int))
+            removed_ids.extend(int(x) for x in lost)
+            removed_count += len(lost)
+        kept = dedup
 
-        # --- Обновляем совпавшие и добавляем новые ---
+        # Регистрируем удаления в реестре (дельта-запись вместо DELETE ALL).
+        for rid in removed_ids:
+            self._register_delete('split_prices', int(rid))
+
+        # --- Обновляем совпавшие (сохраняя id) и добавляем новые ---
+        update_cols = ('name', 'unit', 'price_no_vat', 'price_vat',
+                       'kind', 'group_code', 'group_name')
         if not kept.empty:
             kept_idx = kept.set_index('code')
             inc_idx = inc.set_index('code')
@@ -1134,6 +1474,13 @@ class DatabaseManager:
             for col in update_cols:
                 kept_idx.loc[common, col] = inc_idx.loc[common, col]
             updated_count = int(len(common))
+            # Регистрируем обновления по id (id существующих не меняется).
+            for code in common:
+                row_id = int(kept_idx.at[code, 'id'])
+                self._register_update('split_prices', row_id, {
+                    'id': row_id, 'code': code,
+                    **{c: kept_idx.at[code, c] for c in update_cols},
+                })
             new_codes = inc_idx.index.difference(kept_idx.index)
             new_rows = inc_idx.loc[new_codes].reset_index()
             kept = kept_idx.reset_index()
@@ -1143,49 +1490,57 @@ class DatabaseManager:
 
         added_count = int(len(new_rows))
 
+        # Новые позиции вставляем немедленно (id генерирует SQLite — lastrowid),
+        # чтобы id в кэше совпадали с БД и не конфликтовали с параллельными
+        # вставками другого процесса.
+        if not new_rows.empty:
+            new_rows = new_rows.reindex(columns=[c for c in SPLIT_PRICES_COLS if c != 'id'])
+            new_rows = new_rows.fillna({'price_no_vat': 0.0, 'price_vat': 0.0})
+            real_ids = []
+            for rec in new_rows.to_dict('records'):
+                row = {c: rec[c] for c in new_rows.columns}
+                real_ids.append(self._execute_with_retry(
+                    self._insert_row_get_id, 'split_prices', row))
+            new_rows.insert(0, 'id', real_ids)
+
         combined = (pd.concat([kept, new_rows], ignore_index=True)
                     if not new_rows.empty else kept)
         combined = combined.reindex(columns=SPLIT_PRICES_COLS)
-        if not combined.empty:
-            combined['id'] = range(1, len(combined) + 1)
 
         self.split_prices_cache = combined
         self.split_prices_dirty = True
         return {'added': added_count, 'updated': updated_count, 'removed': removed_count}
 
     def save_split_prices_now(self):
-        """Заменяет таблицу split_prices в SQLite прямым пакетным INSERT.
+        """Сохраняет справочник цен, применяя зарегистрированную дельту.
 
-        Быстрее и корректнее, чем `to_sql(if_exists='replace')`: вставка занимает
-        сотые доли секунды (время определяет только commit на медленном носителе),
-        а схема таблицы с PRIMARY KEY сохраняется. Сбрасывает dirty-флаг.
+        В отличие от прежней полной перезаписи (``DELETE FROM split_prices`` +
+        пакетный INSERT) здесь пишутся только реально изменённые строки, а
+        немедленные вставки новых позиций уже выполнены в
+        ``update_split_prices_incremental``. Это исключает затирание записей,
+        добавленных другим пользователем.
         """
         if self.split_prices_cache is None:
             self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
 
-        cols = SPLIT_PRICES_COLS
-        rows = list(self.split_prices_cache[cols].itertuples(index=False, name=None))
-
-        self.conn.execute("DELETE FROM split_prices")
-        if rows:
-            self.conn.executemany(
-                "INSERT INTO split_prices (id, code, name, unit, price_no_vat,"
-                " price_vat, kind, group_code, group_name)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
+        # Применяем pending-дельту (обновления/удаления); вставки уже в БД.
+        self._save_to_sqlite()
+        # Фиксируем немедленные вставки даже при пустом реестре.
         self.conn.commit()
         self.split_prices_dirty = False
 
     def clear_split_prices(self):
-        """Очищает справочник цен из сплит-формы."""
+        """Очищает справочник цен из сплит-формы (регистрирует удаления)."""
+        if self.split_prices_cache is not None and not self.split_prices_cache.empty:
+            for rid in self.split_prices_cache['id'].astype(int).tolist():
+                self._register_delete('split_prices', int(rid))
         self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
         self.split_prices_dirty = True
 
     def add_split_price(self, code: str, name: str, unit: str, price_no_vat: float,
                         price_vat: float, kind: str = '', group_code: str = '',
                         group_name: str = '') -> int:
-        """Добавляет одну позицию в справочник цен.
+        """Добавляет одну позицию в справочник цен (id генерирует SQLite).
 
         Args:
             code (str): код ресурса из сплит-формы.
@@ -1202,15 +1557,18 @@ class DatabaseManager:
         """
         if self.split_prices_cache is None:
             self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
-        new_id = int(self.split_prices_cache['id'].max()) + 1 if not self.split_prices_cache.empty else 1
-        self.split_prices_cache.loc[len(self.split_prices_cache)] = [
-            new_id, code, name, unit, price_no_vat, price_vat, kind, group_code, group_name,
-        ]
+        row = {'code': code, 'name': name, 'unit': unit,
+               'price_no_vat': price_no_vat, 'price_vat': price_vat,
+               'kind': kind, 'group_code': group_code, 'group_name': group_name}
+        new_id = self._execute_with_retry(self._insert_row_get_id, 'split_prices', row)
+        self.split_prices_cache = self._append_row(
+            self.split_prices_cache,
+            [new_id, code, name, unit, price_no_vat, price_vat, kind, group_code, group_name])
         self.split_prices_dirty = True
         return new_id
 
     def delete_split_price(self, price_id: int):
-        """Удаляет позицию справочника цен по id.
+        """Удаляет позицию справочника цен по id (регистрирует удаление).
 
         Args:
             price_id (int): id записи для удаления.
@@ -1218,6 +1576,7 @@ class DatabaseManager:
         if self.split_prices_cache is None:
             return
         self.split_prices_cache = self.split_prices_cache[self.split_prices_cache['id'] != price_id]
+        self._register_delete('split_prices', int(price_id))
         self.split_prices_dirty = True
 
     def search_split_prices(self, query: str = '', kind: str = '') -> pd.DataFrame:

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Тесты менеджера базы данных (db_manager.py) на временной SQLite-базе."""
 import os
+import sqlite3
+import threading
+import time
 
 import pytest
 
@@ -143,3 +146,180 @@ class TestBackupRotation:
         backups = glob.glob(os.path.join(str(tmp_path), "bak_db.db.*.bak"))
         assert len(backups) >= 1
         manager.close()
+
+    def test_add_after_delete_keeps_other_rows(self, db):
+        """Добавление после удаления не должно перезаписывать чужую строку.
+
+        После фильтрации по id метки индекса DataFrame имеют пропуски;
+        наивный ``df.loc[len(df)]`` попадал в существующую метку.
+        """
+        a = db.add_work("A", "м2", 1.0, 1.0)
+        b = db.add_work("B", "м2", 2.0, 2.0)
+        db.add_work("C", "м2", 3.0, 3.0)
+        db.delete_work(b)
+        d = db.add_work("D", "м2", 4.0, 4.0)
+
+        names = set(db.get_works()["name"].astype(str))
+        assert names == {"A", "C", "D"}
+        db.reload()
+        assert set(db.get_works()["name"].astype(str)) == {"A", "C", "D"}
+        assert d in set(db.get_works()["id"].astype(int))
+        assert a in set(db.get_works()["id"].astype(int))
+
+
+class TestExcelMigration:
+    def test_migrates_legacy_xlsx(self, tmp_path):
+        """Excel-миграция запускается, хотя connect() создаёт .db заранее."""
+        import pandas as pd
+
+        df = pd.DataFrame([{
+            "Работа": "Кровля", "Ед_изм_раб": "м2",
+            "Материал": "Мат", "Ед_изм": "шт",
+            "Расход_1": 2, "Цена_мат_1": 10, "Цена_раб_1": 100,
+            "Расход_2": 1, "Цена_мат_2": 9, "Цена_раб_2": 90,
+        }])
+        df.to_excel(os.path.join(str(tmp_path), "legacy.xlsx"), index=False)
+
+        manager = DatabaseManager(str(tmp_path), "legacy")
+        try:
+            assert list(manager.get_works()["name"]) == ["Кровля"]
+            assert list(manager.get_materials()["name"]) == ["Мат"]
+            assert len(manager.work_materials_cache) == 1
+            assert os.path.exists(os.path.join(str(tmp_path), "legacy_backup.xlsx"))
+        finally:
+            manager.close()
+
+        reopened = DatabaseManager(str(tmp_path), "legacy")
+        try:
+            assert list(reopened.get_works()["name"]) == ["Кровля"]
+        finally:
+            reopened.close()
+
+
+class TestConcurrency:
+    """Два экземпляра DatabaseManager на одном файле БД (общий доступ)."""
+
+    def _work_names(self, manager):
+        manager.reload()
+        return set(manager.get_works()["name"].astype(str))
+
+    def test_two_instances_keep_both_inserts(self, tmp_path):
+        m1 = DatabaseManager(str(tmp_path), "shared")
+        m2 = DatabaseManager(str(tmp_path), "shared")
+        try:
+            m1.add_work("Работа A", "м2", 10.0, 9.0)
+            m2.add_work("Работа B", "м2", 20.0, 19.0)
+
+            # Обе вставки должны сохраниться: вторая запись не перезаписывает
+            # таблицу целиком и не удаляет строку «которой нет в её кэше».
+            assert {"Работа A", "Работа B"} <= self._work_names(m1)
+            assert {"Работа A", "Работа B"} <= self._work_names(m2)
+
+            # id не конфликтуют (генерируются SQLite через lastrowid)
+            ids = m1.get_works()["id"].tolist()
+            assert len(ids) == len(set(ids))
+        finally:
+            m1.close()
+            m2.close()
+
+    def test_edits_of_different_rows_do_not_conflict(self, tmp_path):
+        m1 = DatabaseManager(str(tmp_path), "shared2")
+        m2 = DatabaseManager(str(tmp_path), "shared2")
+        try:
+            wid_a = m1.add_work("A", "м2", 1.0, 1.0)
+            m2.reload()
+            wid_b = m2.add_work("B", "м2", 2.0, 2.0)
+            m1.reload()
+
+            # Каждый правит свою строку — обе правки должны дойти до БД.
+            m1.update_work(wid_a, price_1=111.0)
+            m2.update_work(wid_b, price_1=222.0)
+
+            m1.reload()
+            works = m1.get_works().set_index("name")
+            assert float(works.loc["A", "price_1"]) == 111.0
+            assert float(works.loc["B", "price_1"]) == 222.0
+        finally:
+            m1.close()
+            m2.close()
+
+    def test_split_prices_delta_does_not_wipe_other_instance(self, tmp_path):
+        m1 = DatabaseManager(str(tmp_path), "split_shared")
+        m2 = DatabaseManager(str(tmp_path), "split_shared")
+
+        def rec(code):
+            return {"code": code, "name": code, "unit": "шт",
+                    "price_no_vat": 1.0, "price_vat": 1.22,
+                    "kind": "материал", "group_code": "1", "group_name": "G"}
+        try:
+            # Оба открыты на пустой БД. Каждый загружает свой файл сплит-формы.
+            m1.update_split_prices_incremental([rec("A")])
+            m1.save_split_prices_now()
+            m2.update_split_prices_incremental([rec("B")])
+            m2.save_split_prices_now()
+
+            # Прежняя реализация (DELETE FROM split_prices + INSERT) стёрла бы A.
+            m1.reload()
+            codes = set(m1.get_split_prices()["code"].astype(str))
+            assert {"A", "B"} <= codes
+        finally:
+            m1.close()
+            m2.close()
+
+    def test_rev_and_external_change_detection(self, tmp_path):
+        m1 = DatabaseManager(str(tmp_path), "rev_db")
+        m2 = DatabaseManager(str(tmp_path), "rev_db")
+        try:
+            rev0 = m1.rev
+            m1.add_work("X", "м2", 1.0, 1.0)
+            assert m1.rev > rev0
+            # Второй экземпляр видит рост ревизии и может перезагрузиться.
+            assert m2.check_external_changes()
+            m2.reload()
+            assert not m2.check_external_changes()
+            assert "X" in set(m2.get_works()["name"].astype(str))
+        finally:
+            m1.close()
+            m2.close()
+
+    def test_write_waits_for_busy_lock(self, tmp_path):
+        manager = DatabaseManager(str(tmp_path), "busy_db")
+        db_path = manager.sqlite_path
+        # Внешнее соединение захватывает блокировку записи на 0.4 с.
+        blocker = sqlite3.connect(db_path, timeout=5, check_same_thread=False)
+        blocker.execute("BEGIN IMMEDIATE")
+        released = threading.Event()
+
+        def release():
+            time.sleep(0.4)
+            blocker.commit()
+            blocker.close()
+            released.set()
+
+        t = threading.Thread(target=release)
+        t.start()
+        try:
+            start = time.monotonic()
+            # busy_timeout должен дождаться освобождения блокировки, а не упасть.
+            manager.add_work("После блокировки", "м2", 5.0, 5.0)
+            elapsed = time.monotonic() - start
+            assert released.wait(2.0)
+            assert elapsed >= 0.3  # действительно ждали блокировку
+            manager.reload()
+            assert "После блокировки" in set(manager.get_works()["name"].astype(str))
+        finally:
+            t.join(timeout=3)
+            manager.close()
+
+    def test_backup_rotation_ignores_foreign_backups(self, tmp_path):
+        manager = DatabaseManager(str(tmp_path), "foreign_bak")
+        try:
+            # Чужой бэкап (другое имя пользователя) не должен удаляться.
+            foreign = os.path.join(str(tmp_path), "foreign_bak.db.other_user.20200101_000000_000000.bak")
+            with open(foreign, "w", encoding="utf-8") as f:
+                f.write("x")
+            manager.add_work("W", "м2", 1.0, 1.0)
+            manager.flush()
+            assert os.path.exists(foreign)
+        finally:
+            manager.close()

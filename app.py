@@ -7,6 +7,7 @@ app.py — Главный модуль приложения «Сметчик PRO
 import os
 import sys
 import json
+import getpass
 from datetime import datetime
 
 
@@ -106,6 +107,20 @@ def _is_dir_writable(path: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Пользовательские пути для локальных файлов
+# ---------------------------------------------------------------------------
+
+def _user_suffix() -> str:
+    """Возвращает короткое допустимое имя пользователя для суффикса файлов."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USERNAME") or os.environ.get("USER") or "default"
+    # санитизация: только буквы, цифры, дефис, подчёркивание
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in user)
+
+
+# ---------------------------------------------------------------------------
 # Главное окно
 # ---------------------------------------------------------------------------
 class SmetaMainWindow(QMainWindow):
@@ -194,6 +209,20 @@ class SmetaMainWindow(QMainWindow):
                 "Приложение продолжит работу без базы данных."
             )
 
+        # --- Миграция локальных файлов в попользовательские (до чтения геометрии) ---
+        self._migrate_local_files()
+
+        # --- Предупреждение о сетевом расположении БД ---
+        if self.db_mgr is not None and getattr(self.db_mgr, "is_network_db", False):
+            QMessageBox.warning(
+                self, "База данных на сетевом диске",
+                "База данных расположена на сетевом ресурсе.\n\n"
+                "Режим WAL отключён (журнал DELETE), чтобы избежать повреждения "
+                "файла. При одновременной работе нескольких пользователей возможны "
+                "задержки и конфликты записи.\n\n"
+                "Рекомендуется хранить базу на локальном диске."
+            )
+
         # --- Меню ---
         self._create_menu()
 
@@ -221,6 +250,11 @@ class SmetaMainWindow(QMainWindow):
 
         # --- Статус-бар ---
         self.statusBar().showMessage("Готово")
+
+        # Индикатор общего доступа: ревизия БД и состояние обновления
+        self.shared_db_label = QLabel()
+        self.shared_db_label.setStyleSheet("QLabel { font-size: 12px; color: #555; }")
+        self.statusBar().addPermanentWidget(self.shared_db_label)
 
         # --- Кнопка выхода и дата/время ---
         btn_row = QHBoxLayout()
@@ -262,6 +296,90 @@ class SmetaMainWindow(QMainWindow):
         self._update_datetime()
         self.datetime_timer = self.startTimer(1000)
 
+        # --- Индикатор общего доступа и опрос внешних изменений БД ---
+        self._update_shared_indicator()
+        self._DB_POLL_MS = 4000
+        self._db_poll_timer = QTimer(self)
+        self._db_poll_timer.setInterval(self._DB_POLL_MS)
+        self._db_poll_timer.timeout.connect(self._poll_external_changes)
+        self._db_poll_timer.start()
+
+    # =======================================================================
+    # Общий доступ к БД (несколько копий программы на одном файле)
+    # =======================================================================
+    def _update_shared_indicator(self):
+        """Обновляет индикатор ревизии БД в строке состояния."""
+        if self.db_mgr is None:
+            self.shared_db_label.setText("БД: нет соединения")
+            return
+        self.shared_db_label.setText(f"БД: rev {self.db_mgr.rev}")
+
+    def _poll_external_changes(self):
+        """Периодически проверяет, не изменил ли БД другой экземпляр программы.
+
+        Если ревизия выросла и локальных незаписанных изменений нет —
+        перезагружает кэши и обновляет таблицы справочника. При наличии
+        локальных изменений показывает предупреждение (обновление вручную
+        по Ctrl+R, чтобы не потерять правки).
+        """
+        if self.db_mgr is None:
+            return
+        try:
+            # Не вмешиваемся в фоновую загрузку сплит-формы.
+            thread = getattr(self, "split_load_thread", None)
+            if thread is not None and thread.isRunning():
+                return
+            if not self.db_mgr.check_external_changes():
+                self._update_shared_indicator()
+                return
+            if self.db_mgr.has_local_changes():
+                self.shared_db_label.setText("⚠ БД изменена извне (Ctrl+R)")
+                return
+            self._reload_from_db(notify=True)
+        except Exception:
+            logger.exception("Ошибка проверки внешних изменений БД")
+
+    def _reload_from_db(self, notify: bool = False):
+        """Перезагружает кэши из БД и обновляет таблицы справочника.
+
+        Args:
+            notify (bool): показать сообщение в строке состояния.
+        """
+        if self.db_mgr is None:
+            return
+        self.db_mgr.reload()
+        self._refresh_reference_views()
+        self._update_shared_indicator()
+        if notify:
+            self.statusBar().showMessage(
+                "Справочник обновлён: получены изменения из другой копии программы")
+
+    def _refresh_reference_views(self):
+        """Обновляет таблицы справочника и выпадающие списки из кэшей БД."""
+        self._refresh_works_table()
+        self._refresh_materials_table()
+        self._refresh_link_works_combo()
+        self._refresh_links_table()
+        self._refresh_works_combo()
+        self._refresh_split_view()
+
+    def _manual_refresh_from_db(self):
+        """Принудительно обновляет справочник из БД (Ctrl+R / меню «Файл»).
+
+        Перед перезагрузкой сохраняет локальные изменения (flush), чтобы
+        ручное обновление не приводило к потере правок.
+        """
+        if self.db_mgr is None:
+            self.statusBar().showMessage("Нет соединения с базой данных")
+            return
+        try:
+            self.db_mgr.flush()
+            self._reload_from_db(notify=False)
+            self.statusBar().showMessage("Справочник обновлён из базы")
+        except Exception as e:
+            logger.exception("Ошибка ручного обновления справочника")
+            self.statusBar().showMessage(f"Ошибка обновления: {e}")
+
     def timerEvent(self, event):
         """Обновляет метку даты и времени каждую секунду."""
         if event.timerId() == self.datetime_timer:
@@ -277,6 +395,39 @@ class SmetaMainWindow(QMainWindow):
         self.koeff_label.setText(
             f"Кэф. В1 от В2: работы {self.koeff_work:g}, материалы {self.koeff_material:g}"
         )
+
+    # ------------------------------------------------------------------
+    # Пользовательские пути локальных файлов + однократная миграция
+    # ------------------------------------------------------------------
+
+    def _draft_path(self):
+        return os.path.join(self.db_folder, f"smeta_draft_{_user_suffix()}.json")
+
+    def _column_widths_path(self):
+        return os.path.join(self.db_folder, f"column_widths_{_user_suffix()}.json")
+
+    def _window_geometry_path(self):
+        return os.path.join(self.db_folder, f"window_geometry_{_user_suffix()}.hex")
+
+    def _migrate_local_files(self):
+        """Переносит общие локальные файлы в попользовательские (однократно).
+
+        Если в папке БД есть файл ``smeta_draft.json`` (без суффикса), а
+        пользовательский не существует — переименовывает. То же для
+        ``column_widths.json`` и ``window_geometry.hex``.
+        """
+        def _migrate(old_name, new_path):
+            old_path = os.path.join(self.db_folder, old_name)
+            if os.path.exists(old_path) and not os.path.exists(new_path):
+                try:
+                    os.rename(old_path, new_path)
+                    logger.info("Миграция локального файла: %s → %s", old_name, new_path)
+                except OSError:
+                    logger.exception("Не удалось перенести локальный файл: %s", old_name)
+
+        _migrate(DRAFT_FILE, self._draft_path())
+        _migrate(COLUMN_WIDTHS_FILE, self._column_widths_path())
+        _migrate("window_geometry.hex", self._window_geometry_path())
 
     # =======================================================================
     # Меню
@@ -305,6 +456,13 @@ class SmetaMainWindow(QMainWindow):
         act = QAction("📥 &Импорт из Excel", self)
         act.setShortcut(QKeySequence("Ctrl+I"))
         act.triggered.connect(self._import_from_excel)
+        file_menu.addAction(act)
+
+        file_menu.addSeparator()
+
+        act = QAction("🔄 Обновить из базы", self)
+        act.setShortcut(QKeySequence("Ctrl+R"))
+        act.triggered.connect(self._manual_refresh_from_db)
         file_menu.addAction(act)
 
         file_menu.addSeparator()
@@ -655,8 +813,9 @@ class SmetaMainWindow(QMainWindow):
         self.db_mgr = new_mgr
         self.db_folder = folder
         self.db_name = name  # присваиваем только после успешного открытия
-        # Обновляем снимок черновика для новой базы: читаем файл (если есть)
-        # для корректной работы «Выйти без сохранения» после переключения.
+        # Переносим локальные файлы новой папки БД в попользовательские и
+        # обновляем снимок черновика для новой базы.
+        self._migrate_local_files()
         self._refresh_startup_draft_snapshot()
         self._save_settings()
         self._refresh_db_list()
@@ -672,6 +831,12 @@ class SmetaMainWindow(QMainWindow):
         self._refresh_works_combo()
         self._refresh_split_view()
         self.statusBar().showMessage(f"Активная база: {os.path.join(folder, name + '.db')}")
+        if getattr(new_mgr, "is_network_db", False):
+            QMessageBox.warning(
+                self, "База данных на сетевом диске",
+                "Выбранная база данных расположена на сетевом ресурсе.\n"
+                "Режим WAL отключён; при одновременной работе возможны задержки."
+            )
 
     def _create_works_table_tab(self):
         """Собирает вкладку «Работы» справочника.
@@ -2258,7 +2423,7 @@ class SmetaMainWindow(QMainWindow):
     def _save_draft_now(self):
         """Немедленно записывает черновик сметы в файл."""
         self._draft_timer.stop()
-        draft_path = os.path.join(self.db_folder, DRAFT_FILE)
+        draft_path = self._draft_path()
         try:
             current_state = {
                 'rows': [list(r) for r in self.smeta_rows],
@@ -2285,7 +2450,7 @@ class SmetaMainWindow(QMainWindow):
         пишет черновик при каждом изменении, поэтому без отката к снимку
         отмена сохранения не имела бы эффекта.
         """
-        draft_path = os.path.join(self.db_folder, DRAFT_FILE)
+        draft_path = self._draft_path()
         self._startup_draft_path = draft_path
         self._startup_draft_snapshot = None
         if not os.path.exists(draft_path):
@@ -2316,7 +2481,7 @@ class SmetaMainWindow(QMainWindow):
         При переключении базы снимок обновляется в _switch_database, поэтому
         откат всегда работает для текущей базы.
         """
-        draft_path = os.path.join(self.db_folder, DRAFT_FILE)
+        draft_path = self._draft_path()
         try:
             if self._startup_draft_snapshot is None:
                 # Файла не было на старте — удаляем черновик
@@ -2336,7 +2501,7 @@ class SmetaMainWindow(QMainWindow):
         Это обеспечивает корректную работу «Выйти без сохранения» после
         смены базы в том же сеансе.
         """
-        draft_path = os.path.join(self.db_folder, DRAFT_FILE)
+        draft_path = self._draft_path()
         self._startup_draft_path = draft_path
         self._startup_draft_snapshot = None
         if os.path.exists(draft_path):
@@ -2516,8 +2681,11 @@ class SmetaMainWindow(QMainWindow):
         запуска. Параметры интерфейса (ширины колонок, геометрия, настройки)
         и база данных сохраняются в любом случае.
         """
-        # Останавливаем таймер, чтобы timerEvent не обращался к удалённым виджетам
+        # Останавливаем таймеры, чтобы они не обращались к удалённым виджетам
         self.killTimer(self.datetime_timer)
+        poll_timer = getattr(self, "_db_poll_timer", None)
+        if poll_timer is not None:
+            poll_timer.stop()
         if self._skip_draft_save_on_close:
             self._restore_startup_draft()
         else:
@@ -2641,7 +2809,7 @@ class SmetaMainWindow(QMainWindow):
                 "extra_table": self._get_widths(self.extra_table),
                 "split_table": self._get_widths(self.split_table),
             }
-            path = os.path.join(self.db_folder, COLUMN_WIDTHS_FILE)
+            path = self._column_widths_path()
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(widths, f, ensure_ascii=False)
         except Exception:
@@ -2686,7 +2854,7 @@ class SmetaMainWindow(QMainWindow):
         инициализации главного окна.
         """
         try:
-            path = os.path.join(self.db_folder, COLUMN_WIDTHS_FILE)
+            path = self._column_widths_path()
             if not os.path.exists(path):
                 return
             with open(path, "r", encoding="utf-8") as f:
@@ -2729,7 +2897,7 @@ class SmetaMainWindow(QMainWindow):
         """
         try:
             geo = self.saveGeometry()
-            path = os.path.join(self.db_folder, "window_geometry.hex")
+            path = self._window_geometry_path()
             with open(path, "w", encoding="utf-8") as f:
                 f.write(geo.data().hex())
         except Exception:
@@ -2744,7 +2912,7 @@ class SmetaMainWindow(QMainWindow):
         Вызывается при инициализации главного окна.
         """
         try:
-            path = os.path.join(self.db_folder, "window_geometry.hex")
+            path = self._window_geometry_path()
             if not os.path.exists(path):
                 return False
             with open(path, "r", encoding="utf-8") as f:
@@ -2852,6 +3020,7 @@ class SmetaMainWindow(QMainWindow):
             "Ctrl+S — Сохранить черновик\n"
             "Ctrl+E — Экспорт в Excel\n"
             "Ctrl+I — Импорт из Excel\n"
+            "Ctrl+R — Обновить справочник из базы\n"
             "Ctrl+Z — Отменить действие\n"
             "Ctrl+Y — Повторить действие\n"
             "Ctrl+W — Добавить работу\n"
