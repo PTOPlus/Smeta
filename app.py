@@ -41,6 +41,7 @@ from constants import (
 )
 from widgets import SplitPriceTableModel, SplitFormLoadThread
 from dialogs import NewDatabaseDialog, SettingsDialog, SectionDialog, DatabaseStartupDialog
+from version_sync import sync_readme_version
 
 logger = get_logger("app")
 
@@ -3267,6 +3268,11 @@ def main():
     """Запускает приложение «Сметчик PRO» (версия — в константе APP_VERSION)."""
     setup_logging()
     logger.info("Запуск %s", APP_TITLE)
+    # Держим номер версии в README.md в актуальном состоянии (источник — APP_VERSION).
+    try:
+        sync_readme_version()
+    except Exception:
+        logger.exception("Синхронизация версии README.md не удалась")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     icon = _load_app_icon()

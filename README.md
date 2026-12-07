@@ -1,4 +1,4 @@
-# Сметчик PRO 5.4.6
+# Сметчик PRO 5.4.7
 
    Программа для составления смет с поддержкой двух вариантов цены
 
@@ -61,6 +61,6 @@
    📦 ЗАВИСИМОСТИ
          pip install pandas openpyxl xlsxwriter PyQt6 python_calamine pillow
 
-    Версия: 5.4.6
+    Версия: 5.4.7
    Разработчик: @pto_plus
    Поддержка: <vremyanca@list.ru>
