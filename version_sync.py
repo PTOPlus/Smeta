@@ -11,6 +11,7 @@ version_sync.py
 """
 import os
 import re
+import sys
 from typing import Optional
 
 from constants import APP_VERSION
@@ -27,8 +28,17 @@ _VERSION_LINE_RE = re.compile(r"(^[ \t]*Версия:[ \t]*)(\d+\.\d+\.\d+)", re
 
 
 def readme_path() -> str:
-    """Возвращает путь к README.md рядом с модулями приложения."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), README_NAME)
+    """Возвращает путь к README.md рядом с модулями приложения.
+
+    В собранном через PyInstaller exe модули лежат во временной папке
+    распаковки, поэтому там README не ищется — используется папка рядом
+    с исполняемым файлом.
+    """
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, README_NAME)
 
 
 def sync_readme_version(path: Optional[str] = None,
