@@ -9,7 +9,7 @@ constants.py
 # Название и версия приложения. Единственное место, где задаётся номер версии:
 # заголовок окна, диалог «О программе» и другие надписи берут значения отсюда.
 APP_NAME = "Сметчик PRO"
-APP_VERSION = "5.4.7"
+APP_VERSION = "5.4.8"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 DRAFT_FILE = "smeta_draft.json"
@@ -41,3 +41,36 @@ SETTINGS_FILE = "settings.json"
 # Ширины колонок таблицы сплит-формы по умолчанию
 # (порядок = SplitPriceTableModel.SPLIT_COLUMNS)
 SPLIT_DEFAULT_WIDTHS = [150, 520, 70, 130, 140, 150, 90, 300]
+
+# --- Undo/Redo ---
+# Лимит размера undo-стека (количество запоминаемых действий) по умолчанию
+# и допустимые границы для настройки.
+UNDO_LIMIT_DEFAULT = 50
+UNDO_LIMIT_MIN = 1
+UNDO_LIMIT_MAX = 1000
+
+# --- Автосохранение черновика ---
+# Режимы автосохранения:
+#  • AUTOSAVE_MODE_EVENTS   — сохранение по выбранным событиям (перечень условий);
+#  • AUTOSAVE_MODE_INTERVAL — сохранение по времени, каждые N минут.
+AUTOSAVE_MODE_EVENTS = "events"
+AUTOSAVE_MODE_INTERVAL = "interval"
+AUTOSAVE_MODES = [
+    (AUTOSAVE_MODE_EVENTS, "По условиям (перечень событий)"),
+    (AUTOSAVE_MODE_INTERVAL, "По времени (каждые N минут)"),
+]
+AUTOSAVE_INTERVAL_DEFAULT_MIN = 5
+AUTOSAVE_INTERVAL_MIN = 1
+AUTOSAVE_INTERVAL_MAX = 720
+
+# Условия автосохранения: (ключ, подпись). Порядок — как в диалоге настроек.
+AUTOSAVE_EVENTS = [
+    ("row_add_delete", "Добавление/удаление строки"),
+    ("section_create", "Создание раздела"),
+    ("recalc", "Пересчёт и пересборка сметы (в т.ч. по справочнику)"),
+    ("cell_edit", "Редактирование ячейки сметы"),
+    ("paste_value", "Вставка значения"),
+    ("extra_change", "Изменение доп. расходов"),
+    ("import_switch", "Импорт из Excel и переключение базы"),
+    ("close_window", "Закрытие окна"),
+]

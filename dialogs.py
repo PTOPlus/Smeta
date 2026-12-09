@@ -10,6 +10,14 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QComboBox, QMessageBox, QFileDialog, QFormLayout, QHeaderView,
     QDoubleSpinBox, QAbstractItemView, QTableWidget, QTableWidgetItem,
+    QGroupBox, QCheckBox, QSpinBox,
+)
+
+from constants import (
+    AUTOSAVE_MODES, AUTOSAVE_EVENTS, AUTOSAVE_MODE_EVENTS,
+    AUTOSAVE_MODE_INTERVAL, AUTOSAVE_INTERVAL_DEFAULT_MIN,
+    AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX,
+    UNDO_LIMIT_DEFAULT, UNDO_LIMIT_MIN, UNDO_LIMIT_MAX,
 )
 
 
@@ -175,18 +183,23 @@ class NewDatabaseDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Диалог настроек приложения."""
+    """Диалог настроек приложения.
+
+    Содержит: папки базы данных и экспорта, коэффициенты автоподстановки цены
+    В1 от В2 (отдельно для работ и материалов), лимит истории действий
+    (Undo/Redo) и настройки автосохранения черновика: по времени (каждые
+    N минут) или по перечню условий.
+    """
 
     def __init__(self, parent=None):
-        """Строит диалог настроек: папки базы/экспорта и коэффициенты В1 от В2
-        отдельно для работ и материалов.
+        """Строит диалог настроек.
 
         Args:
             parent: Родительское виджет (окно приложения) или None.
         """
         super().__init__(parent)
         self.setWindowTitle("Настройки")
-        self.setFixedSize(450, 320)
+        self.setMinimumSize(560, 700)
 
         folder_w = QLineEdit()
         export_w = QLineEdit()
@@ -235,6 +248,69 @@ class SettingsDialog(QDialog):
         row_koeff_mat.addWidget(QLabel("Коэффициент В1 от В2 (материалы):"))
         row_koeff_mat.addWidget(koeff_mat_w)
 
+        # --- История действий (Undo/Redo) ---
+        undo_group = QGroupBox("История действий (Undo/Redo)")
+        undo_layout = QHBoxLayout()
+        undo_layout.addWidget(QLabel("Запоминаемых действий:"))
+        undo_limit_spin = QSpinBox()
+        undo_limit_spin.setRange(UNDO_LIMIT_MIN, UNDO_LIMIT_MAX)
+        undo_limit_spin.setValue(UNDO_LIMIT_DEFAULT)
+        undo_limit_spin.setToolTip(
+            "Сколько последних действий хранит undo-стек "
+            "(сколько раз можно отменить через Ctrl+Z)."
+        )
+        undo_layout.addWidget(undo_limit_spin)
+        undo_layout.addStretch()
+        undo_group.setLayout(undo_layout)
+
+        # --- Автосохранение черновика ---
+        autosave_group = QGroupBox("Автосохранение черновика")
+        autosave_layout = QVBoxLayout()
+
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Режим:"))
+        autosave_mode_combo = QComboBox()
+        for key, label in AUTOSAVE_MODES:
+            autosave_mode_combo.addItem(label, key)
+        autosave_mode_combo.setCurrentIndex(0)
+        mode_row.addWidget(autosave_mode_combo)
+        mode_row.addStretch()
+        autosave_layout.addLayout(mode_row)
+
+        interval_row = QHBoxLayout()
+        interval_row.addWidget(QLabel("Сохранять каждые:"))
+        autosave_interval_spin = QSpinBox()
+        autosave_interval_spin.setRange(AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX)
+        autosave_interval_spin.setValue(AUTOSAVE_INTERVAL_DEFAULT_MIN)
+        autosave_interval_spin.setSuffix(" мин")
+        interval_row.addWidget(autosave_interval_spin)
+        interval_row.addStretch()
+        autosave_layout.addLayout(interval_row)
+
+        events_title = QLabel("Сохранять при событиях:")
+        autosave_layout.addWidget(events_title)
+
+        event_checks = {}
+        for key, label in AUTOSAVE_EVENTS:
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            event_checks[key] = cb
+            autosave_layout.addWidget(cb)
+
+        autosave_group.setLayout(autosave_layout)
+
+        def update_autosave_enabled():
+            """Включает только элементы выбранного режима автосохранения."""
+            mode = autosave_mode_combo.currentData()
+            is_interval = mode == AUTOSAVE_MODE_INTERVAL
+            autosave_interval_spin.setEnabled(is_interval)
+            events_title.setEnabled(not is_interval)
+            for cb in event_checks.values():
+                cb.setEnabled(not is_interval)
+
+        autosave_mode_combo.currentIndexChanged.connect(update_autosave_enabled)
+        update_autosave_enabled()
+
         btn_save = QPushButton("Сохранить")
         btn_cancel = QPushButton("Отмена")
         btn_save.setDefault(True)
@@ -250,6 +326,8 @@ class SettingsDialog(QDialog):
         layout.addLayout(row_export)
         layout.addLayout(row_koeff_work)
         layout.addLayout(row_koeff_mat)
+        layout.addWidget(undo_group)
+        layout.addWidget(autosave_group)
         layout.addStretch()
         layout.addLayout(row_btn)
         self.setLayout(layout)
@@ -258,21 +336,60 @@ class SettingsDialog(QDialog):
         self.export_edit = export_w
         self.koeff_work_spin = koeff_work_w
         self.koeff_mat_spin = koeff_mat_w
+        self.undo_limit_spin = undo_limit_spin
+        self.autosave_mode_combo = autosave_mode_combo
+        self.autosave_interval_spin = autosave_interval_spin
+        self.autosave_event_checks = event_checks
+        self._update_autosave_enabled = update_autosave_enabled
+
+    def set_values(self, values):
+        """Заполняет элементы диалога текущими настройками приложения.
+
+        Args:
+            values (dict): словарь настроек с ключами 'folder', 'export',
+                'koeff_work', 'koeff_material', 'undo_limit', 'autosave_mode',
+                'autosave_interval_min', 'autosave_events'.
+        """
+        self.folder_edit.setText(values.get('folder', ''))
+        self.export_edit.setText(values.get('export', ''))
+        self.koeff_work_spin.setValue(values.get('koeff_work', 1.0))
+        self.koeff_mat_spin.setValue(values.get('koeff_material', 1.0))
+        self.undo_limit_spin.setValue(values.get('undo_limit', UNDO_LIMIT_DEFAULT))
+        self.autosave_interval_spin.setValue(
+            values.get('autosave_interval_min', AUTOSAVE_INTERVAL_DEFAULT_MIN))
+
+        mode = values.get('autosave_mode', AUTOSAVE_MODE_EVENTS)
+        idx = self.autosave_mode_combo.findData(mode)
+        self.autosave_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+        events = values.get('autosave_events', {})
+        for key, cb in self.autosave_event_checks.items():
+            cb.setChecked(bool(events.get(key, True)))
+        self._update_autosave_enabled()
 
     def get_values(self):
         """Возвращает настройки, выбранные пользователем.
 
         Returns:
-            tuple[str, str, float, float]: (папка базы данных, папка экспорта,
-            коэффициент цены В1 от В2 для работ, коэффициент цены В1 от В2
-            для материалов).
+            dict: {'folder', 'export', 'koeff_work', 'koeff_material',
+            'undo_limit', 'autosave_mode', 'autosave_interval_min',
+            'autosave_events'} — папки базы и экспорта, коэффициенты цены В1
+            от В2 для работ и материалов, лимит undo-стека, режим и интервал
+            автосохранения, включённые события автосохранения.
         """
-        return (
-            self.folder_edit.text().strip(),
-            self.export_edit.text().strip(),
-            self.koeff_work_spin.value(),
-            self.koeff_mat_spin.value(),
-        )
+        return {
+            'folder': self.folder_edit.text().strip(),
+            'export': self.export_edit.text().strip(),
+            'koeff_work': self.koeff_work_spin.value(),
+            'koeff_material': self.koeff_mat_spin.value(),
+            'undo_limit': self.undo_limit_spin.value(),
+            'autosave_mode': self.autosave_mode_combo.currentData(),
+            'autosave_interval_min': self.autosave_interval_spin.value(),
+            'autosave_events': {
+                key: cb.isChecked()
+                for key, cb in self.autosave_event_checks.items()
+            },
+        }
 
 
 class SectionDialog(QDialog):

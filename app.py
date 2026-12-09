@@ -38,6 +38,10 @@ from constants import (
     COL_COST1, COL_NORM2, COL_VOL2, COL_PRICE2, COL_COST2,
     EDITABLE_WORK, EDITABLE_MAT, COLUMN_WIDTHS_FILE, SETTINGS_FILE,
     SPLIT_DEFAULT_WIDTHS,
+    UNDO_LIMIT_DEFAULT, UNDO_LIMIT_MIN, UNDO_LIMIT_MAX,
+    AUTOSAVE_MODE_EVENTS, AUTOSAVE_MODE_INTERVAL, AUTOSAVE_MODES,
+    AUTOSAVE_INTERVAL_DEFAULT_MIN, AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX,
+    AUTOSAVE_EVENTS,
 )
 from widgets import SplitPriceTableModel, SplitFormLoadThread
 from dialogs import NewDatabaseDialog, SettingsDialog, SectionDialog, DatabaseStartupDialog
@@ -153,6 +157,13 @@ class SmetaMainWindow(QMainWindow):
         self.koeff_material = 1.0
         self.db_mgr = None
 
+        # Настройки истории действий (Undo/Redo) и автосохранения черновика.
+        # Загружаются из settings.json в _load_settings() ниже.
+        self.undo_limit = UNDO_LIMIT_DEFAULT
+        self.autosave_mode = AUTOSAVE_MODE_EVENTS
+        self.autosave_interval_min = AUTOSAVE_INTERVAL_DEFAULT_MIN
+        self.autosave_events = {key: True for key, _ in AUTOSAVE_EVENTS}
+
         # Данные сметы
         self.smeta_title = "Смета"
         self.smeta_rows = []
@@ -167,15 +178,20 @@ class SmetaMainWindow(QMainWindow):
         self.sections = []
         self.works_combo_list = []
 
+        # Признак того, что в ячейках сметы (нормы расхода / цены) были
+        # локальные правки пользователя. Используется при пересчёте по кнопке
+        # «Пересчитать»: если правки есть — пользователю предлагается выбор
+        # между данными справочника и его собственными значениями.
+        self._smeta_local_edits = False
+
         # Черновик: состояние на момент запуска (для выхода без сохранения)
         self._skip_draft_save_on_close = False
         self._startup_draft_path = None
         self._startup_draft_snapshot = None  # байты файла черновика на старте (None — файла не было)
 
-        # Undo-стек (ограниченный размер)
+        # Undo-стек (ограниченный размер — настройка undo_limit)
         self._undo_stack = []
         self._redo_stack = []
-        self._MAX_UNDO = 50
 
         # Дебаунс автосохранения черновика: частые изменения не пишут файл
         # на каждый чих — запись выполняется не чаще, чем раз в _DRAFT_DEBOUNCE_MS.
@@ -183,6 +199,11 @@ class SmetaMainWindow(QMainWindow):
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
         self._draft_timer.timeout.connect(self._save_draft_now)
+        # Флаг «черновик изменён»: используется в режиме автосохранения по времени.
+        self._draft_dirty = False
+        # Таймер автосохранения по времени (каждые N минут).
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.timeout.connect(self._autosave_tick)
 
         # Копируемые значения
         self.copied_value = None
@@ -191,6 +212,7 @@ class SmetaMainWindow(QMainWindow):
         # --- Настройки (загружаем до создания БД) ---
         self._settings_db_valid = False
         self._load_settings()
+        self._apply_autosave_settings()
 
         # --- Если настройки отсутствуют или путь к БД недоступен — показываем диалог ---
         if not self._settings_db_valid:
@@ -786,7 +808,8 @@ class SmetaMainWindow(QMainWindow):
             name (str): имя базы (без расширения).
         """
         try:
-            self._save_draft_now()
+            if self._autosave_event_enabled("import_switch"):
+                self._save_draft_now()
         except Exception:
             logger.exception("Ошибка сохранения черновика при переключении базы")
 
@@ -1912,7 +1935,7 @@ class SmetaMainWindow(QMainWindow):
             return
         self._push_undo_state()
         self.smeta_rows.extend(block)
-        self._save_draft()
+        self._save_draft("row_add_delete")
         self._update_table_from_rows()
         self.statusBar().showMessage(f"Добавлена: {work_name} (объём: {vol})")
 
@@ -1928,7 +1951,7 @@ class SmetaMainWindow(QMainWindow):
             self._push_undo_state()
             self.sections = dlg.get_sections()
             self._rebuild_with_sections()
-            self._save_draft()
+            self._save_draft("section_create")
             self._update_table_from_rows()
 
     def _show_startup_db_dialog(self):
@@ -2008,7 +2031,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows.append(("Бетононасос", "", "", "",
                                 self.extra_betonopump1, "", "", "",
                                 self.extra_betonopump2, "", ""))
-        self._save_draft()
+        self._save_draft("row_add_delete")
         self._update_table_from_rows()
 
     def _recalc_smeta(self):
@@ -2021,19 +2044,78 @@ class SmetaMainWindow(QMainWindow):
         нормы) применяются к уже составленной смете. Работы, отсутствующие в
         справочнике, остаются без изменений.
 
+        Если в ячейках сметы (нормы расхода или цены) ранее были локальные
+        правки пользователя, перед пересчётом показывается диалог выбора
+        источника данных:
+        - «Из справочника» — значения норм и цен заменяются актуальными
+          данными справочника (локальные правки теряются);
+        - «Локальные правки» — сохраняются введённые пользователем нормы и
+          цены, пересчитываются только производные величины (объёмы, суммы,
+          итоги);
+        - «Отмена» — пересчёт не выполняется.
+
         Перед пересчётом текущее состояние сохраняется в undo-стек, поэтому
         пересчёт можно отменить (Ctrl+Z).
         """
+        use_reference = True
+        if self._smeta_local_edits:
+            choice = self._ask_recalc_source()
+            if choice == "cancel":
+                return
+            use_reference = (choice == "reference")
+
         self._push_undo_state()
         if self.db_mgr is not None:
             try:
                 self.db_mgr.flush()
             except Exception as e:
                 self.statusBar().showMessage(f"Не удалось сохранить базу: {e}")
-        self.smeta_rows = resync_smeta_with_db(self.smeta_rows, None, self.db_mgr)
+
+        if use_reference:
+            self.smeta_rows = resync_smeta_with_db(self.smeta_rows, None, self.db_mgr)
+            self._smeta_local_edits = False
+            message = "Смета пересчитана по справочнику"
+        else:
+            # Оставляем локальные нормы и цены пользователя, пересчитываем
+            # только производные величины.
+            self.smeta_rows = rebuild_smeta(self.smeta_rows)
+            message = "Смета пересчитана с учётом локальных правок"
+
         self._update_table_from_rows()
-        self._save_draft()
-        self.statusBar().showMessage("Смета пересчитана по справочнику")
+        self._save_draft("recalc")
+        self.statusBar().showMessage(message)
+
+    def _ask_recalc_source(self):
+        """Спрашивает у пользователя источник данных для пересчёта сметы.
+
+        Вызывается, когда в ячейках сметы есть локальные правки норм расхода
+        или цен. Пользователь выбирает, заменить ли их данными справочника
+        или сохранить свои значения.
+
+        Returns:
+            str: ``"reference"`` — брать нормы и цены из справочника,
+                ``"local"`` — использовать локальные правки,
+                ``"cancel"`` — отменить пересчёт.
+        """
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Пересчёт сметы")
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setText(
+            "В ячейках сметы есть локальные правки норм расхода или цен.\n\n"
+            "Откуда брать расход и цены при пересчёте?"
+        )
+        btn_reference = msg.addButton("Из справочника", QMessageBox.ButtonRole.AcceptRole)
+        btn_local = msg.addButton("Использовать локальные правки", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msg.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_local)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_reference:
+            return "reference"
+        if clicked == btn_local:
+            return "local"
+        return "cancel"
 
 
     def _clear_smeta(self):
@@ -2046,14 +2128,16 @@ class SmetaMainWindow(QMainWindow):
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                  QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        self._push_undo_state()
-        self.smeta_rows = []
-        self.sections = []
+            self._push_undo_state()
+            self.smeta_rows = []
+            self.sections = []
+            self._smeta_local_edits = False
         self.smeta_title = "Смета"
+        self._smeta_local_edits = False
         self.title_edit.setText(self.smeta_title)
         self._update_table_from_rows()
         self._update_totals()
-        self._save_draft()
+        self._save_draft("row_add_delete")
         self.statusBar().showMessage("Смета очищена")
 
     # =======================================================================
@@ -2152,7 +2236,7 @@ class SmetaMainWindow(QMainWindow):
                     row_data[1] = f"{SECTION_PREFIX}{new_name}"
                     self.smeta_rows[row] = tuple(row_data)
                     self._update_table_from_rows()
-                    self._save_draft()
+                    self._save_draft("cell_edit")
                 return
             except Exception:
                 # Неудача
@@ -2176,10 +2260,15 @@ class SmetaMainWindow(QMainWindow):
         if ok:
             self._push_undo_state()
             row_data[col] = round(val, 3) if col in (COL_NORM1, COL_NORM2, COL_VOL1, COL_VOL2) else round(val, 2)
+            # Правка нормы расхода или цены — это локальное изменение, которое
+            # может расходиться со справочником. Запоминаем, чтобы при пересчёте
+            # предложить пользователю выбор источника данных.
+            if col in (COL_NORM1, COL_NORM2, COL_PRICE1, COL_PRICE2):
+                self._smeta_local_edits = True
             self.smeta_rows[row] = tuple(row_data)
             self.smeta_rows = rebuild_smeta(self.smeta_rows)
             self._update_table_from_rows()
-            self._save_draft()
+            self._save_draft("cell_edit")
             self.statusBar().showMessage(f"Изменено: {CALC_HEADERS[col]} = {val}")
 
     # =======================================================================
@@ -2304,7 +2393,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows.insert(row, section_row)
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
-        self._save_draft()
+        self._save_draft("section_create")
         self.statusBar().showMessage(f"Раздел создан выше строки {row + 1}")
 
     def _create_section_below(self, row: int):
@@ -2325,7 +2414,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows.insert(row + 1, section_row)
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
-        self._save_draft()
+        self._save_draft("section_create")
         self.statusBar().showMessage(f"Раздел создан ниже строки {row + 1}")
 
     def _copy_cell(self):
@@ -2361,10 +2450,16 @@ class SmetaMainWindow(QMainWindow):
         self._push_undo_state()
         row_data = list(self.smeta_rows[r])
         row_data[c] = self.copied_value
+        # Вставка нормы расхода или цены в строку работы/материала — локальное
+        # изменение, учитываемое при выборе источника данных в пересчёте.
+        target_name = str(self.smeta_rows[r][1]).strip()
+        if (is_work(target_name) or is_material(target_name)) and \
+                c in (COL_NORM1, COL_NORM2, COL_PRICE1, COL_PRICE2):
+            self._smeta_local_edits = True
         self.smeta_rows[r] = tuple(row_data)
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
-        self._save_draft()
+        self._save_draft("paste_value")
 
     def _delete_selected_rows(self):
         """Удаляет выделенные строки из сметы с пересчётом.
@@ -2405,20 +2500,72 @@ class SmetaMainWindow(QMainWindow):
 
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
-        self._save_draft()
+        self._save_draft("row_add_delete")
         self.statusBar().showMessage(f"Удалено строк: {len(to_delete)}")
 
     # =======================================================================
     # Черновик
     # =======================================================================
-    def _save_draft(self):
-        """Откладывает автосохранение черновика (дебаунс).
+    def _autosave_event_enabled(self, event):
+        """Проверяет, разрешено ли автосохранение для указанного события.
 
-        При частых изменениях файл пишется не на каждое действие, а не чаще
-        одного раза в ``_DRAFT_DEBOUNCE_MS`` мс после последнего вызова.
-        Для немедленной записи (например, при закрытии) используйте
-        ``_save_draft_now()``.
+        В режиме «по времени» любое событие лишь помечает черновик изменённым,
+        поэтому проверка считается пройденной. В режиме «по условиям» запись
+        выполняется только для событий, включённых в настройках.
+
+        Args:
+            event (str): ключ события из constants.AUTOSAVE_EVENTS.
+
+        Returns:
+            bool: True, если автосохранение по этому событию разрешено.
         """
+        if self.autosave_mode == AUTOSAVE_MODE_INTERVAL:
+            return True
+        return bool(self.autosave_events.get(event, True))
+
+    def _apply_autosave_settings(self):
+        """Применяет настройки автосохранения: интервал и запуск таймера.
+
+        В режиме «по времени» запускает периодический таймер, в режиме
+        «по условиям» — останавливает его.
+        """
+        if self.autosave_mode == AUTOSAVE_MODE_INTERVAL:
+            interval_ms = max(1, int(self.autosave_interval_min)) * 60_000
+            self._autosave_timer.setInterval(interval_ms)
+            self._autosave_timer.start()
+        else:
+            self._autosave_timer.stop()
+
+    def _autosave_tick(self):
+        """Срабатывает по таймеру в режиме автосохранения «по времени».
+
+        Пишет черновик, только если смета изменялась с момента последней записи.
+        """
+        if self.autosave_mode != AUTOSAVE_MODE_INTERVAL:
+            return
+        if not self._draft_dirty:
+            return
+        self._save_draft_now()
+        self.statusBar().showMessage(
+            f"Черновик автосохранён (каждые {self.autosave_interval_min} мин)")
+
+    def _save_draft(self, event="any"):
+        """Откладывает автосохранение черновика с учётом настроек.
+
+        В режиме «по условиям» запись планируется (с дебаунсом), только если
+        событие ``event`` включено в настройках. В режиме «по времени» вызов
+        лишь помечает черновик изменённым — файл пишет периодический таймер
+        (``_autosave_tick``). Для немедленной записи (например, при явном
+        сохранении или закрытии) используйте ``_save_draft_now()``.
+
+        Args:
+            event (str): ключ события из constants.AUTOSAVE_EVENTS.
+        """
+        if not self._autosave_event_enabled(event):
+            return
+        if self.autosave_mode == AUTOSAVE_MODE_INTERVAL:
+            self._draft_dirty = True
+            return
         self._draft_timer.start(self._DRAFT_DEBOUNCE_MS)
 
     def _save_draft_now(self):
@@ -2434,6 +2581,7 @@ class SmetaMainWindow(QMainWindow):
                           self.extra_lifting1, self.extra_lifting2,
                           self.extra_trash1, self.extra_trash2,
                           self.extra_betonopump1, self.extra_betonopump2),
+                'local_edits': self._smeta_local_edits,
             }
             draft = {
                 'current_state': current_state,
@@ -2441,6 +2589,7 @@ class SmetaMainWindow(QMainWindow):
             }
             with open(draft_path, 'w', encoding='utf-8') as f:
                 json.dump(draft, f, ensure_ascii=False, indent=2)
+            self._draft_dirty = False
         except Exception as e:
             self.statusBar().showMessage(f"Ошибка сохранения черновика: {e}")
 
@@ -2596,7 +2745,7 @@ class SmetaMainWindow(QMainWindow):
 
             self.smeta_rows = rebuild_smeta(self.smeta_rows)
             self._update_table_from_rows()
-            self._save_draft()
+            self._save_draft("import_switch")
 
             self._refresh_works_table()
             self._refresh_materials_table()
@@ -2687,9 +2836,14 @@ class SmetaMainWindow(QMainWindow):
         poll_timer = getattr(self, "_db_poll_timer", None)
         if poll_timer is not None:
             poll_timer.stop()
+        autosave_timer = getattr(self, "_autosave_timer", None)
+        if autosave_timer is not None:
+            autosave_timer.stop()
         if self._skip_draft_save_on_close:
             self._restore_startup_draft()
-        else:
+        elif self._autosave_event_enabled("close_window"):
+            # Сохраняем при закрытии, если разрешено событие «Закрытие окна»
+            # (в режиме «по времени» — всегда, чтобы записать накопленное).
             self._save_draft_now()
         self._skip_draft_save_on_close = False
         self._save_column_widths()
@@ -2745,7 +2899,7 @@ class SmetaMainWindow(QMainWindow):
         self.extra_trash2 = to_float(self.extra_table.item(2, 2).text())
         self.extra_betonopump1 = to_float(self.extra_table.item(3, 1).text())
         self.extra_betonopump2 = to_float(self.extra_table.item(3, 2).text())
-        self._save_draft()
+        self._save_draft("extra_change")
         self._update_totals()
 
     def _on_extra_cell_double_click(self, row, col):
@@ -2973,6 +3127,30 @@ class SmetaMainWindow(QMainWindow):
                 self.koeff_material = settings["koeff_price"]
             if "koeff_material" in settings:
                 self.koeff_material = settings["koeff_material"]
+
+            # История действий (Undo/Redo): лимит запоминаемых действий.
+            try:
+                undo_limit = int(settings.get("undo_limit", UNDO_LIMIT_DEFAULT))
+            except (TypeError, ValueError):
+                undo_limit = UNDO_LIMIT_DEFAULT
+            self.undo_limit = max(UNDO_LIMIT_MIN, min(UNDO_LIMIT_MAX, undo_limit))
+
+            # Автосохранение черновика: режим, интервал и перечень условий.
+            mode = settings.get("autosave_mode", AUTOSAVE_MODE_EVENTS)
+            self.autosave_mode = (mode if mode in (AUTOSAVE_MODE_EVENTS, AUTOSAVE_MODE_INTERVAL)
+                                  else AUTOSAVE_MODE_EVENTS)
+            try:
+                interval = int(settings.get("autosave_interval_min",
+                                            AUTOSAVE_INTERVAL_DEFAULT_MIN))
+            except (TypeError, ValueError):
+                interval = AUTOSAVE_INTERVAL_DEFAULT_MIN
+            self.autosave_interval_min = max(AUTOSAVE_INTERVAL_MIN,
+                                             min(AUTOSAVE_INTERVAL_MAX, interval))
+            saved_events = settings.get("autosave_events")
+            if isinstance(saved_events, dict):
+                for key, _ in AUTOSAVE_EVENTS:
+                    if key in saved_events:
+                        self.autosave_events[key] = bool(saved_events[key])
         except Exception:
             logger.exception("Не удалось загрузить настройки")
 
@@ -2989,6 +3167,10 @@ class SmetaMainWindow(QMainWindow):
                 "export_folder": self.export_folder,
                 "koeff_work": self.koeff_work,
                 "koeff_material": self.koeff_material,
+                "undo_limit": self.undo_limit,
+                "autosave_mode": self.autosave_mode,
+                "autosave_interval_min": self.autosave_interval_min,
+                "autosave_events": dict(self.autosave_events),
             }
             path = os.path.join(_get_base_dir(), SETTINGS_FILE)
             with open(path, "w", encoding="utf-8") as f:
@@ -3033,18 +3215,32 @@ class SmetaMainWindow(QMainWindow):
 
     def show_settings(self):
         dlg = SettingsDialog(self)
-        dlg.folder_edit.setText(self.db_folder)
-        dlg.export_edit.setText(self.export_folder)
-        dlg.koeff_work_spin.setValue(self.koeff_work)
-        dlg.koeff_mat_spin.setValue(self.koeff_material)
+        dlg.set_values({
+            'folder': self.db_folder,
+            'export': self.export_folder,
+            'koeff_work': self.koeff_work,
+            'koeff_material': self.koeff_material,
+            'undo_limit': self.undo_limit,
+            'autosave_mode': self.autosave_mode,
+            'autosave_interval_min': self.autosave_interval_min,
+            'autosave_events': self.autosave_events,
+        })
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            folder, export, koeff_work, koeff_mat = dlg.get_values()
-            if folder:
-                self.db_folder = folder
-            if export:
-                self.export_folder = export
-            self.koeff_work = koeff_work
-            self.koeff_material = koeff_mat
+            values = dlg.get_values()
+            if values['folder']:
+                self.db_folder = values['folder']
+            if values['export']:
+                self.export_folder = values['export']
+            self.koeff_work = values['koeff_work']
+            self.koeff_material = values['koeff_material']
+            self.undo_limit = values['undo_limit']
+            self.autosave_mode = values['autosave_mode']
+            self.autosave_interval_min = values['autosave_interval_min']
+            self.autosave_events = values['autosave_events']
+            # Новый лимит применяем сразу: лишние состояния из стека отбрасываем.
+            if len(self._undo_stack) > self.undo_limit:
+                self._undo_stack = self._undo_stack[-self.undo_limit:]
+            self._apply_autosave_settings()
             self._update_koeff_label()
             self._save_settings()
             self.statusBar().showMessage("Настройки сохранены")
@@ -3062,11 +3258,13 @@ class SmetaMainWindow(QMainWindow):
                       self.extra_lifting1, self.extra_lifting2,
                       self.extra_trash1, self.extra_trash2,
                       self.extra_betonopump1, self.extra_betonopump2),
+            'local_edits': self._smeta_local_edits,
         }
         self._undo_stack.append(state)
-        # Ограничиваем размер undo-стека, чтобы память не росла бесконечно
-        if len(self._undo_stack) > self._MAX_UNDO:
-            self._undo_stack = self._undo_stack[-self._MAX_UNDO:]
+        # Ограничиваем размер undo-стека настройкой undo_limit,
+        # чтобы память не росла бесконечно
+        if len(self._undo_stack) > self.undo_limit:
+            self._undo_stack = self._undo_stack[-self.undo_limit:]
         self._redo_stack.clear()  # Очищаем redo-стек при новом действии
 
     def _undo(self):
@@ -3087,6 +3285,7 @@ class SmetaMainWindow(QMainWindow):
                       self.extra_lifting1, self.extra_lifting2,
                       self.extra_trash1, self.extra_trash2,
                       self.extra_betonopump1, self.extra_betonopump2),
+            'local_edits': self._smeta_local_edits,
         })
         self._restore_state(state)
         self.statusBar().showMessage("Действие отменено (Ctrl+Z)")
@@ -3109,6 +3308,7 @@ class SmetaMainWindow(QMainWindow):
                       self.extra_lifting1, self.extra_lifting2,
                       self.extra_trash1, self.extra_trash2,
                       self.extra_betonopump1, self.extra_betonopump2),
+            'local_edits': self._smeta_local_edits,
         })
         self._restore_state(state)
         self.statusBar().showMessage("Действие повторено (Ctrl+Y)")
@@ -3137,6 +3337,7 @@ class SmetaMainWindow(QMainWindow):
             self.extra_betonopump1, self.extra_betonopump2 = extra[6], extra[7]
         else:
             self.extra_betonopump1 = self.extra_betonopump2 = 0.0
+        self._smeta_local_edits = bool(state.get('local_edits', False))
         self._update_extra_table()
         self._update_table_from_rows()
 
