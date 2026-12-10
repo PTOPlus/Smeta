@@ -325,6 +325,120 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_split_kind ON split_prices(kind);
         """)
 
+    def _ensure_work_materials_pk(self):
+        """Гарантирует PRIMARY KEY (work_id, material_id) у таблицы связей.
+
+        В ранних версиях программы таблица ``work_materials`` создавалась без
+        составного первичного ключа. ``CREATE TABLE IF NOT EXISTS`` не меняет
+        уже существующую таблицу, поэтому дельта-запись через
+        ``INSERT ... ON CONFLICT(work_id, material_id)`` падала с ошибкой
+        «ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+        constraint». Если ключ отсутствует, таблица пересоздаётся с корректной
+        схемой; данные сохраняются, а дубликаты пар (work_id, material_id)
+        схлопываются в одну строку.
+        """
+        for _seq, name, _uniq, _origin, _partial in self.conn.execute(
+                "PRAGMA index_list('work_materials')").fetchall():
+            cols = [r[2] for r in self.conn.execute(
+                f"PRAGMA index_info('{name}')").fetchall()]
+            if cols == ['work_id', 'material_id']:
+                return  # первичный/уникальный ключ уже корректный
+
+        logger.warning(
+            "Миграция схемы: у таблицы work_materials отсутствует "
+            "PRIMARY KEY (work_id, material_id) — пересоздание таблицы")
+        # PRAGMA foreign_keys применяется только вне открытой транзакции.
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self.conn.execute("""
+                CREATE TABLE work_materials_new (
+                    work_id INTEGER NOT NULL,
+                    material_id INTEGER NOT NULL,
+                    consumption_1 REAL DEFAULT 0.0,
+                    consumption_2 REAL DEFAULT 0.0,
+                    round_up INTEGER DEFAULT 0,
+                    PRIMARY KEY (work_id, material_id),
+                    FOREIGN KEY (work_id) REFERENCES works(id) ON DELETE CASCADE,
+                    FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE CASCADE
+                )""")
+            # GROUP BY схлопывает дубликаты пар, OR IGNORE — страховка.
+            self.conn.execute("""
+                INSERT OR IGNORE INTO work_materials_new
+                    (work_id, material_id, consumption_1, consumption_2, round_up)
+                SELECT work_id, material_id, consumption_1, consumption_2, round_up
+                FROM work_materials
+                GROUP BY work_id, material_id""")
+            self.conn.execute("DROP TABLE work_materials")
+            self.conn.execute("ALTER TABLE work_materials_new RENAME TO work_materials")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_wm_work ON work_materials(work_id)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_wm_material ON work_materials(material_id)")
+            self.conn.commit()
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON")
+
+    def _try_delete_invalid_rows(self, table: str, where: str):
+        """Пытается удалить из БД строки с некорректным ключом (best-effort).
+
+        Кэш уже очищен в памяти, поэтому ошибка удаления (например, FK-несоответствие)
+        не должна прерывать загрузку — она лишь фиксируется в логе.
+        """
+        try:
+            self.conn.execute(f"DELETE FROM {table} WHERE {where}")
+            self.conn.commit()
+        except sqlite3.OperationalError:
+            logger.exception(
+                "Не удалось удалить повреждённые строки из %s (where: %s)",
+                table, where)
+
+    def _normalize_id_cache(self, table: str):
+        """Приводит колонку ``id`` кэша к целому и убирает строки без id.
+
+        В повреждённой/старой базе могут оказаться строки с NULL/нечисловым
+        ``id``. Первичный ключ их не допускает, а интерфейс падает при попытке
+        ``int(row['id'])``. Такие строки — мусор, на который не могут ссылаться
+        связи, поэтому они отбрасываются из кэша и удаляются из самой БД.
+
+        Args:
+            table (str): имя таблицы-кэша (``works``, ``materials``,
+                ``split_prices``).
+        """
+        attr = f'{table}_cache'
+        cache = getattr(self, attr, None)
+        if cache is None or 'id' not in cache.columns:
+            return
+        ids = pd.to_numeric(cache['id'], errors='coerce')
+        bad = ids.isna()
+        if bad.any():
+            logger.warning(
+                "Таблица %s: отброшено строк без корректного id — %d",
+                table, int(bad.sum()))
+            cache = cache[~bad].copy()
+            self._try_delete_invalid_rows(table, 'id')
+        if not cache.empty:
+            cache['id'] = pd.to_numeric(cache['id'], errors='coerce').astype('int64')
+        setattr(self, attr, cache)
+
+    def _normalize_link_keys(self):
+        """Приводит ключи связей к целому и убирает строки без валидного ключа."""
+        cache = self.work_materials_cache
+        if cache is None or cache.empty:
+            return
+        wid = pd.to_numeric(cache['work_id'], errors='coerce')
+        mid = pd.to_numeric(cache['material_id'], errors='coerce')
+        bad = wid.isna() | mid.isna()
+        if bad.any():
+            logger.warning(
+                "work_materials: отброшено связей без корректного ключа — %d",
+                int(bad.sum()))
+            cache = cache[~bad].copy()
+            self._try_delete_invalid_rows(
+                'work_materials', 'work_id IS NULL OR material_id IS NULL')
+        if not cache.empty:
+            cache['work_id'] = pd.to_numeric(cache['work_id'], errors='coerce').astype('int64')
+            cache['material_id'] = pd.to_numeric(cache['material_id'], errors='coerce').astype('int64')
+        self.work_materials_cache = cache
+
     def _load_from_sqlite(self):
         """Загружает данные из SQLite в кэш в памяти.
         
@@ -339,11 +453,22 @@ class DatabaseManager:
         except sqlite3.OperationalError:
             logger.debug("Колонка round_up уже существует")
 
+        # Миграция схемы: у связей должен быть PK (work_id, material_id).
+        self._ensure_work_materials_pk()
+
         # Читаем таблицы
         self.works_cache = pd.read_sql_query("SELECT * FROM works", self.conn)
         self.materials_cache = pd.read_sql_query("SELECT * FROM materials", self.conn)
         self.work_materials_cache = pd.read_sql_query("SELECT * FROM work_materials", self.conn)
         self.split_prices_cache = pd.read_sql_query("SELECT * FROM split_prices", self.conn)
+
+        # Нормализация id: повреждённые строки без числового первичного ключа
+        # (NULL/NaN) нельзя ни показать, ни использовать как ключ — иначе
+        # int(row['id']) падает с «cannot convert float NaN to integer».
+        self._normalize_id_cache('works')
+        self._normalize_id_cache('materials')
+        self._normalize_id_cache('split_prices')
+        self._normalize_link_keys()
 
         # Убедимся, что колонка round_up присутствует (для старых БД после ALTER)
         if 'round_up' not in self.work_materials_cache.columns:

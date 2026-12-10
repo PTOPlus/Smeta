@@ -2128,10 +2128,9 @@ class SmetaMainWindow(QMainWindow):
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                  QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-            self._push_undo_state()
-            self.smeta_rows = []
-            self.sections = []
-            self._smeta_local_edits = False
+        self._push_undo_state()
+        self.smeta_rows = []
+        self.sections = []
         self.smeta_title = "Смета"
         self._smeta_local_edits = False
         self.title_edit.setText(self.smeta_title)
