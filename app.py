@@ -16,30 +16,32 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QMessageBox, QFileDialog, QDialog,
     QFormLayout, QHeaderView, QDoubleSpinBox, QMenu,
-    QAbstractItemView, QInputDialog, QTableView, QProgressBar,
+    QAbstractItemView, QInputDialog, QTableView, QProgressBar, QStatusBar,
 )
-from PyQt6.QtCore import Qt, QModelIndex, QTimer, QByteArray, QUrl
+from PyQt6.QtCore import (
+    Qt, QTimer, QByteArray, QUrl, QAbstractItemModel, QItemSelectionModel,
+)
 from PyQt6.QtGui import QAction, QFont, QIcon, QKeySequence, QColor, QDesktopServices
 
 from smeta_core import (
     build_work_block, rebuild_smeta, resync_smeta_with_db, compute_grand_totals,
     export_smeta_to_excel, parse_exported_sheet, parse_meta_sheet,
     to_float, apply_price_koeff, is_section, is_work, is_total, is_material, clean_name,
-    SECTION_PREFIX, WORK_PREFIX, TOTAL_PREFIX,
-    CALC_HEADERS, COLS,
+    SECTION_PREFIX,
+    CALC_HEADERS,
 )
-from split_form import read_split_form, export_split_prices_to_excel, KIND_MATERIAL, KIND_MACHINE
+from split_form import export_split_prices_to_excel, KIND_MATERIAL, KIND_MACHINE
 from db_manager import DatabaseManager
 from app_logging import setup_logging, get_logger
 from constants import (
-    APP_NAME, APP_VERSION, APP_TITLE, DRAFT_FILE, WINDOW_SIZE,
+    APP_TITLE, DRAFT_FILE, WINDOW_SIZE,
     FONT_FAMILY, FONT_SIZE, TABLE_ROW_HEIGHT,
-    COL_NUM, COL_NAME, COL_UNIT, COL_NORM1, COL_VOL1, COL_PRICE1,
+    COL_NUM, COL_NORM1, COL_VOL1, COL_PRICE1,
     COL_COST1, COL_NORM2, COL_VOL2, COL_PRICE2, COL_COST2,
     EDITABLE_WORK, EDITABLE_MAT, COLUMN_WIDTHS_FILE, SETTINGS_FILE,
     SPLIT_DEFAULT_WIDTHS,
     UNDO_LIMIT_DEFAULT, UNDO_LIMIT_MIN, UNDO_LIMIT_MAX,
-    AUTOSAVE_MODE_EVENTS, AUTOSAVE_MODE_INTERVAL, AUTOSAVE_MODES,
+    AUTOSAVE_MODE_EVENTS, AUTOSAVE_MODE_INTERVAL,
     AUTOSAVE_INTERVAL_DEFAULT_MIN, AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX,
     AUTOSAVE_EVENTS,
 )
@@ -63,6 +65,49 @@ def _cell(value, right_align=False):
     item = QTableWidgetItem(str(value) if value is not None else "")
     if right_align:
         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    return item
+
+
+def _series_value(series, column: str):
+    """Возвращает значение колонки из строки DataFrame (``pd.Series``).
+
+    В pandas 3.0 ``Series.__getitem__`` возвращает объединение типов
+    (``Series | ndarray | Any``), из-за чего ``int(x['id'])`` и
+    ``float(x['price_1'])`` не проходят проверку типов. Метод ``item()``
+    даёт скаляр и корректно типизирован.
+
+    Args:
+        series: Строка DataFrame (``pd.Series``).
+        column (str): Имя колонки.
+
+    Returns:
+        Значение ячейки в виде скаляра.
+    """
+    return series[column].item()
+
+
+def _item(table, row: int, col: int):
+    """Возвращает ячейку таблицы, сужая тип до не-None.
+
+    ``QTableWidget.item()`` в типах PyQt6 объявлен как возвращающий
+    ``QTableWidgetItem | None``. Все ячейки в приложении создаются заранее
+    (при заполнении таблицы), поэтому ``None`` здесь означает ошибку
+    заполнения, а не штатную ситуацию.
+
+    Args:
+        table: Таблица (QTableWidget или QTableView).
+        row (int): Номер строки.
+        col (int): Номер столбца.
+
+    Returns:
+        QTableWidgetItem: Ячейка с типом, исключающим ``None``.
+
+    Raises:
+        RuntimeError: Если ячейка не найдена.
+    """
+    item = table.item(row, col)
+    if item is None:
+        raise RuntimeError(f"Ячейка [{row}, {col}] не найдена")
     return item
 
 
@@ -134,7 +179,104 @@ class SmetaMainWindow(QMainWindow):
     Содержит две вкладки — «Составление сметы» и «Справочник», — а также
     работу с базами данных, черновиком, настройками и экспортом/импортом Excel.
     Название окна и версия берутся из константы APP_TITLE.
+
+    В стабах типизации уточнены те элементы, которые в типах PyQt6 объявлены
+    как Optional (``menuBar()``, ``statusBar()``, ``verticalHeader()``,
+    ``horizontalHeader()``, ``item()``, ``selectionModel()``): они сохраняются
+    в атрибуты экземпляра с явным типом, чтобы статический анализатор не
+    требовал проверок на ``None`` при каждом обращении.
     """
+
+    # --- Стабы типизации для элементов, объявленных в PyQt6 как Optional ---
+    _status: QStatusBar
+    _smeta_vheader: QHeaderView
+    _smeta_hheader: QHeaderView
+    _extra_vheader: QHeaderView
+    _extra_hheader: QHeaderView
+    _works_vheader: QHeaderView
+    _works_hheader: QHeaderView
+    _materials_vheader: QHeaderView
+    _materials_hheader: QHeaderView
+    _links_vheader: QHeaderView
+    _links_hheader: QHeaderView
+    _split_vheader: QHeaderView
+    _split_hheader: QHeaderView
+
+    @property
+    def _db(self) -> DatabaseManager:
+        """Возвращает менеджер БД, сужая тип до не-None.
+
+        ``self.db_mgr`` объявлен как ``DatabaseManager | None`` (при старте он
+        может не открыться). Большинство методов работают только при открытой
+        базе, поэтому вместо проверок ``if self.db_mgr is None`` в каждом из
+        них используется этот property: он гарантирует анализатору не-None тип
+        и бросает понятную ошибку, если соединения всё-таки нет.
+        """
+        if self.db_mgr is None:
+            raise RuntimeError("Нет соединения с базой данных")
+        return self.db_mgr
+
+    @property
+    def _smeta_viewport(self) -> QWidget:
+        """Возвращает вьюпорт таблицы сметы (см. ``_require``)."""
+        return self._require(self.smeta_table.viewport(), "Вьюпорт таблицы сметы")
+
+    @property
+    def _smeta_table_selection(self) -> QItemSelectionModel:
+        """Возвращает модель выделения таблицы сметы (см. ``_require``)."""
+        return self._require(self.smeta_table.selectionModel(),
+                             "Модель выделения таблицы сметы")
+
+    @property
+    def _split_table_selection(self) -> QItemSelectionModel:
+        """Возвращает модель выделения таблицы сплит-формы (см. ``_require``)."""
+        return self._require(self.split_table.selectionModel(),
+                             "Модель выделения сплит-формы")
+
+    @property
+    def _extra_viewport(self) -> QWidget:
+        """Возвращает вьюпорт таблицы доп. расходов (см. ``_require``)."""
+        return self._require(self.extra_table.viewport(), "Вьюпорт таблицы доп. расходов")
+
+    @property
+    def _extra_model(self) -> QAbstractItemModel:
+        """Возвращает модель таблицы доп. расходов (см. ``_require``)."""
+        return self._require(self.extra_table.model(), "Модель таблицы доп. расходов")
+
+    @property
+    def _smeta_model(self) -> QAbstractItemModel:
+        """Возвращает модель таблицы сметы (см. ``_require``)."""
+        return self._require(self.smeta_table.model(), "Модель таблицы сметы")
+
+    @property
+    def _split_model_ref(self) -> QAbstractItemModel:
+        """Возвращает модель таблицы сплит-формы (см. ``_require``)."""
+        return self._require(self.split_table.model(), "Модель таблицы сплит-формы")
+
+    @staticmethod
+    def _require(obj, what):
+        """Возвращает ``obj``, сужая тип до не-None.
+
+        В типах PyQt6 некоторые геттеры (``statusBar()``, ``menuBar()``,
+        ``verticalHeader()``, ``horizontalHeader()``, ``item()``,
+        ``selectionModel()``) объявлены как возвращающие ``Optional``.
+        В рантайме они всегда возвращают объект, но статическому анализатору
+        этого недостаточно. Этот helper выполняет сужение типа в одном месте,
+        не загромождая код проверками ``if obj is None``.
+
+        Args:
+            obj: Любой объект, возможно ``None``.
+            what (str): Название элемента — попадает в сообщение об ошибке.
+
+        Returns:
+            Тот же объект, но с типом, исключающим ``None``.
+
+        Raises:
+            RuntimeError: Если объект unexpectedly оказался ``None``.
+        """
+        if obj is None:
+            raise RuntimeError(f"{what} недоступен")
+        return obj
 
     def __init__(self):
         """Инициализирует состояние окна и собирает весь интерфейс.
@@ -272,12 +414,15 @@ class SmetaMainWindow(QMainWindow):
         self.tabs.addTab(self.ref_tab, "Справочник")
 
         # --- Статус-бар ---
-        self.statusBar().showMessage("Готово")
+        # statusBar() в типах PyQt6 возвращает Optional, поэтому сохраняем
+        # стаб в атрибут: дальше он используется без проверок на None
+        self._status = self._require(self.statusBar(), "Строка состояния")
+        self._status.showMessage("Готово")
 
         # Индикатор общего доступа: ревизия БД и состояние обновления
         self.shared_db_label = QLabel()
         self.shared_db_label.setStyleSheet("QLabel { font-size: 12px; color: #555; }")
-        self.statusBar().addPermanentWidget(self.shared_db_label)
+        self._status.addPermanentWidget(self.shared_db_label)
 
         # --- Кнопка выхода и дата/время ---
         btn_row = QHBoxLayout()
@@ -335,7 +480,7 @@ class SmetaMainWindow(QMainWindow):
         if self.db_mgr is None:
             self.shared_db_label.setText("БД: нет соединения")
             return
-        self.shared_db_label.setText(f"БД: rev {self.db_mgr.rev}")
+        self.shared_db_label.setText(f"БД: rev {self._db.rev}")
 
     def _poll_external_changes(self):
         """Периодически проверяет, не изменил ли БД другой экземпляр программы.
@@ -352,10 +497,10 @@ class SmetaMainWindow(QMainWindow):
             thread = getattr(self, "split_load_thread", None)
             if thread is not None and thread.isRunning():
                 return
-            if not self.db_mgr.check_external_changes():
+            if not self._db.check_external_changes():
                 self._update_shared_indicator()
                 return
-            if self.db_mgr.has_local_changes():
+            if self._db.has_local_changes():
                 self.shared_db_label.setText("⚠ БД изменена извне (Ctrl+R)")
                 return
             self._reload_from_db(notify=True)
@@ -370,11 +515,11 @@ class SmetaMainWindow(QMainWindow):
         """
         if self.db_mgr is None:
             return
-        self.db_mgr.reload()
+        self._db.reload()
         self._refresh_reference_views()
         self._update_shared_indicator()
         if notify:
-            self.statusBar().showMessage(
+            self._status.showMessage(
                 "Справочник обновлён: получены изменения из другой копии программы")
 
     def _refresh_reference_views(self):
@@ -393,19 +538,23 @@ class SmetaMainWindow(QMainWindow):
         ручное обновление не приводило к потере правок.
         """
         if self.db_mgr is None:
-            self.statusBar().showMessage("Нет соединения с базой данных")
+            self._status.showMessage("Нет соединения с базой данных")
             return
         try:
-            self.db_mgr.flush()
+            self._db.flush()
             self._reload_from_db(notify=False)
-            self.statusBar().showMessage("Справочник обновлён из базы")
+            self._status.showMessage("Справочник обновлён из базы")
         except Exception as e:
             logger.exception("Ошибка ручного обновления справочника")
-            self.statusBar().showMessage(f"Ошибка обновления: {e}")
+            self._status.showMessage(f"Ошибка обновления: {e}")
 
-    def timerEvent(self, event):
-        """Обновляет метку даты и времени каждую секунду."""
-        if event.timerId() == self.datetime_timer:
+    def timerEvent(self, a0):
+        """Обновляет метку даты и времени каждую секунду.
+
+        Имя параметра совпадает с базовым (``QObject.timerEvent``), иначе
+        статический анализатор считает переопределение несовместимым.
+        """
+        if a0 is not None and a0.timerId() == self.datetime_timer:
             self._update_datetime()
 
     def _update_datetime(self):
@@ -463,8 +612,17 @@ class SmetaMainWindow(QMainWindow):
         и «Справка» (о программе). Горячие клавиши задаются прямо здесь.
         """
         menubar = self.menuBar()
+        assert menubar is not None  # menuBar() объявлен как Optional, в рантайме всегда есть
 
-        file_menu = menubar.addMenu("&Файл")
+        file_menu = QMenu("&Файл", self)
+        menubar.addMenu(file_menu)
+
+        act = QAction("🆕 &Новая смета", self)
+        act.setShortcut(QKeySequence("Ctrl+N"))
+        act.triggered.connect(self._new_smeta)
+        file_menu.addAction(act)
+
+        file_menu.addSeparator()
 
         act = QAction("💾 &Сохранить черновик", self)
         act.setShortcut(QKeySequence("Ctrl+S"))
@@ -502,7 +660,8 @@ class SmetaMainWindow(QMainWindow):
         act.triggered.connect(self.close)
         file_menu.addAction(act)
 
-        edit_menu = menubar.addMenu("&Правка")
+        edit_menu = QMenu("&Правка", self)
+        menubar.addMenu(edit_menu)
 
         act = QAction("&Отменить (Ctrl+Z)", self)
         act.setShortcut(QKeySequence.StandardKey.Undo)
@@ -526,7 +685,8 @@ class SmetaMainWindow(QMainWindow):
         act.triggered.connect(self._show_section_dialog)
         edit_menu.addAction(act)
 
-        help_menu = menubar.addMenu("&Справка")
+        help_menu = QMenu("&Справка", self)
+        menubar.addMenu(help_menu)
         act = QAction("&О программе", self)
         act.setShortcut(QKeySequence.StandardKey.HelpContents)
         act.triggered.connect(self._show_about)
@@ -557,6 +717,10 @@ class SmetaMainWindow(QMainWindow):
         top_row.addWidget(QLabel("Название сметы:"))
         top_row.addWidget(self.title_edit)
         top_row.addStretch()
+
+        self.btn_new_smeta = QPushButton("🆕 Новая смета")
+        self.btn_new_smeta.clicked.connect(self._new_smeta)
+        top_row.addWidget(self.btn_new_smeta)
 
         self.btn_sections = QPushButton("📑 Разделы")
         self.btn_sections.clicked.connect(self._show_section_dialog)
@@ -611,17 +775,23 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_table.setColumnCount(len(CALC_HEADERS))
         self.smeta_table.setHorizontalHeaderLabels(CALC_HEADERS)
         self.smeta_table.setRowCount(0)
-        self.smeta_table.verticalHeader().setVisible(False)
+        # verticalHeader()/horizontalHeader() в типах PyQt6 возвращают Optional,
+        # поэтому заголовки сохраняются в атрибуты экземпляра
+        self._smeta_vheader = self._require(self.smeta_table.verticalHeader(),
+                                            "Вертикальный заголовок таблицы сметы")
+        self._smeta_hheader = self._require(self.smeta_table.horizontalHeader(),
+                                            "Горизонтальный заголовок таблицы сметы")
+        self._smeta_vheader.setVisible(False)
         self.smeta_table.setAlternatingRowColors(True)
         self.smeta_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.smeta_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.smeta_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.smeta_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.smeta_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.smeta_table.horizontalHeader().setStretchLastSection(True)
+        self._smeta_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._smeta_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._smeta_hheader.setStretchLastSection(True)
         self.smeta_table.cellDoubleClicked.connect(self._on_cell_double_click)
         self.smeta_table.customContextMenuRequested.connect(self._show_table_context_menu)
-        self.smeta_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._smeta_hheader.sectionResized.connect(self._save_column_widths)
         layout.addWidget(self.smeta_table, 1)  # stretch=1 — растягивается только таблица сметы
 
         # Итоги
@@ -648,11 +818,15 @@ class SmetaMainWindow(QMainWindow):
         self.extra_table.setHorizontalHeaderLabels(["Дополнительные затраты", "Стоимость В1", "Стоимость В2"])
         self.extra_table.setRowCount(4)
         self.extra_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.extra_table.verticalHeader().setVisible(False)
-        self.extra_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.extra_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.extra_table.horizontalHeader().setStretchLastSection(True)
-        self.extra_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._extra_vheader = self._require(self.extra_table.verticalHeader(),
+                                            "Вертикальный заголовок доп. расходов")
+        self._extra_hheader = self._require(self.extra_table.horizontalHeader(),
+                                            "Горизонтальный заголовок доп. расходов")
+        self._extra_vheader.setVisible(False)
+        self._extra_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._extra_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._extra_hheader.setStretchLastSection(True)
+        self._extra_hheader.sectionResized.connect(self._save_column_widths)
         self.extra_table.cellDoubleClicked.connect(self._on_extra_cell_double_click)
 
         row_labels = [
@@ -663,8 +837,8 @@ class SmetaMainWindow(QMainWindow):
         ]
         for r, label in enumerate(row_labels):
             self.extra_table.setItem(r, 0, QTableWidgetItem(label))
-            self.extra_table.item(r, 0).setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.extra_table.item(r, 0).setFlags(self.extra_table.item(r, 0).flags() & ~Qt.ItemFlag.ItemIsEditable)
+            _item(self.extra_table, r, 0).setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            _item(self.extra_table, r, 0).setFlags(_item(self.extra_table, r, 0).flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.extra_table.setItem(r, 1, _cell("0.00", True))
             self.extra_table.setItem(r, 2, _cell("0.00", True))
 
@@ -817,11 +991,11 @@ class SmetaMainWindow(QMainWindow):
         # неудачном _load_settings на старте self.db_mgr ещё None.
         if self.db_mgr is not None:
             try:
-                self.db_mgr.flush()
+                self._db.flush()
             except Exception:
                 logger.exception("Ошибка сохранения текущей БД при переключении")
             try:
-                self.db_mgr.close()
+                self._db.close()
             except Exception:
                 logger.exception("Ошибка закрытия текущей БД при переключении")
 
@@ -854,7 +1028,7 @@ class SmetaMainWindow(QMainWindow):
         self._refresh_links_table()
         self._refresh_works_combo()
         self._refresh_split_view()
-        self.statusBar().showMessage(f"Активная база: {os.path.join(folder, name + '.db')}")
+        self._status.showMessage(f"Активная база: {os.path.join(folder, name + '.db')}")
         if getattr(new_mgr, "is_network_db", False):
             QMessageBox.warning(
                 self, "База данных на сетевом диске",
@@ -889,11 +1063,15 @@ class SmetaMainWindow(QMainWindow):
         self.works_table.setHorizontalHeaderLabels(["№", "Название", "Ед. изм.", "Цена В1", "Цена В2"])
         self.works_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self.works_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.works_table.verticalHeader().setVisible(False)
-        self.works_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.works_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.works_table.horizontalHeader().setStretchLastSection(True)
-        self.works_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._works_vheader = self._require(self.works_table.verticalHeader(),
+                                            "Вертикальный заголовок таблицы работ")
+        self._works_hheader = self._require(self.works_table.horizontalHeader(),
+                                            "Горизонтальный заголовок таблицы работ")
+        self._works_vheader.setVisible(False)
+        self._works_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._works_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._works_hheader.setStretchLastSection(True)
+        self._works_hheader.sectionResized.connect(self._save_column_widths)
         self.works_table.cellDoubleClicked.connect(self._on_works_double_click)
         self.works_table.itemChanged.connect(self._on_work_item_changed)
         layout.addWidget(self.works_table)
@@ -949,11 +1127,15 @@ class SmetaMainWindow(QMainWindow):
         self.materials_table.setHorizontalHeaderLabels(["№", "Название", "Ед. изм.", "Цена В1", "Цена В2"])
         self.materials_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self.materials_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.materials_table.verticalHeader().setVisible(False)
-        self.materials_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.materials_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.materials_table.horizontalHeader().setStretchLastSection(True)
-        self.materials_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._materials_vheader = self._require(self.materials_table.verticalHeader(),
+                                                "Вертикальный заголовок таблицы материалов")
+        self._materials_hheader = self._require(self.materials_table.horizontalHeader(),
+                                                "Горизонтальный заголовок таблицы материалов")
+        self._materials_vheader.setVisible(False)
+        self._materials_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._materials_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._materials_hheader.setStretchLastSection(True)
+        self._materials_hheader.sectionResized.connect(self._save_column_widths)
         self.materials_table.cellDoubleClicked.connect(self._on_materials_double_click)
         self.materials_table.itemChanged.connect(self._on_material_item_changed)
         layout.addWidget(self.materials_table)
@@ -1021,11 +1203,15 @@ class SmetaMainWindow(QMainWindow):
         self.links_table.setHorizontalHeaderLabels(["Материал", "Ед. изм.", "Расход В1", "Расход В2", "Цена В1", "Цена В2", "Окр. ↑"])
         self.links_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self.links_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.links_table.verticalHeader().setVisible(False)
-        self.links_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.links_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.links_table.horizontalHeader().setStretchLastSection(True)
-        self.links_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._links_vheader = self._require(self.links_table.verticalHeader(),
+                                            "Вертикальный заголовок таблицы связей")
+        self._links_hheader = self._require(self.links_table.horizontalHeader(),
+                                            "Горизонтальный заголовок таблицы связей")
+        self._links_vheader.setVisible(False)
+        self._links_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._links_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._links_hheader.setStretchLastSection(True)
+        self._links_hheader.sectionResized.connect(self._save_column_widths)
         self.links_table.itemChanged.connect(self._on_link_item_changed)
         layout.addWidget(self.links_table)
 
@@ -1090,10 +1276,14 @@ class SmetaMainWindow(QMainWindow):
         self.split_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.split_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.split_table.setWordWrap(False)
-        self.split_table.verticalHeader().setVisible(False)
-        self.split_table.verticalHeader().setDefaultSectionSize(TABLE_ROW_HEIGHT)
-        self.split_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.split_table.horizontalHeader().setStretchLastSection(True)
+        self._split_vheader = self._require(self.split_table.verticalHeader(),
+                                            "Вертикальный заголовок сплит-формы")
+        self._split_hheader = self._require(self.split_table.horizontalHeader(),
+                                            "Горизонтальный заголовок сплит-формы")
+        self._split_vheader.setVisible(False)
+        self._split_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._split_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._split_hheader.setStretchLastSection(True)
         self.split_table.setAlternatingRowColors(True)
         # Сортировка по нажатию на заголовок (повторный клик — обратный порядок).
         # Обработка — в SplitPriceTableModel.sort(): сортировка DataFrame
@@ -1102,11 +1292,11 @@ class SmetaMainWindow(QMainWindow):
         self.split_table.setSortingEnabled(True)
         # Начальное состояние — без сортировки (порядок файла), иначе Qt
         # ставит индикатор на первой колонке и подсвечивает её без причины
-        self.split_table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self._split_hheader.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         # Ширины колонок: значения по умолчанию, далее их перезапишет _load_column_widths
         for c, w in enumerate(SPLIT_DEFAULT_WIDTHS):
             self.split_table.setColumnWidth(c, w)
-        self.split_table.horizontalHeader().sectionResized.connect(self._save_column_widths)
+        self._split_hheader.sectionResized.connect(self._save_column_widths)
         layout.addWidget(self.split_table)
 
         # Прогресс загрузки
@@ -1153,7 +1343,7 @@ class SmetaMainWindow(QMainWindow):
         kind = self.split_kind_combo.currentText().strip()
         kind = kind if kind != "Все" else ""
 
-        df = self.db_mgr.search_split_prices(query, kind)
+        df = self._db.search_split_prices(query, kind)
         self._split_model.set_data(df)
         self.split_count_label.setText(f"Записей: {df.shape[0]}")
 
@@ -1164,7 +1354,7 @@ class SmetaMainWindow(QMainWindow):
         после чего скачать файл сплит-формы кнопкой «Скачать сплит-форму».
         """
         QDesktopServices.openUrl(QUrl("https://fgiscs.minstroyrf.ru/prices"))
-        self.statusBar().showMessage(
+        self._status.showMessage(
             "Открыт сайт ФГИС ЦС. Выберите регион и квартал, скачайте сплит-форму, "
             "затем загрузите файл кнопкой «Загрузить сплит-форму»."
         )
@@ -1184,7 +1374,7 @@ class SmetaMainWindow(QMainWindow):
         self.split_progress.setVisible(True)
         self.split_cancel_btn.setVisible(True)
         self.split_progress.setRange(0, 0)  # индикатор ожидания до первой пачки строк
-        self.statusBar().showMessage("Загрузка сплит-формы...")
+        self._status.showMessage("Загрузка сплит-формы...")
 
         self.split_load_thread = SplitFormLoadThread(path)
         self.split_load_thread.progress.connect(self._on_split_load_progress)
@@ -1198,30 +1388,30 @@ class SmetaMainWindow(QMainWindow):
         if self.split_load_thread is not None and self.split_load_thread.isRunning():
             self.split_load_thread.cancel()
             self.split_cancel_btn.setEnabled(False)
-            self.statusBar().showMessage("Отмена загрузки...")
+            self._status.showMessage("Отмена загрузки...")
 
     def _on_split_load_progress(self, processed, total):
         """Обновляет прогресс-бар при чтении сплит-формы."""
         if self.split_progress.maximum() == 0:
             self.split_progress.setRange(0, max(total, 1))
         self.split_progress.setValue(processed)
-        self.statusBar().showMessage(f"Загрузка: {processed:,} из {total:,} строк")
+        self._status.showMessage(f"Загрузка: {processed:,} из {total:,} строк")
 
     def _on_split_load_ready(self, records, stats):
         """Обрабатывает успешное завершение загрузки сплит-формы."""
         if stats.get('cancelled'):
-            self.statusBar().showMessage("Загрузка отменена — данные не изменены")
+            self._status.showMessage("Загрузка отменена — данные не изменены")
             return
 
         # Показываем пользователю, что происходит (на флешке commit может занять 7-8 сек)
-        self.statusBar().showMessage("Сохранение в базу...")
+        self._status.showMessage("Сохранение в базу...")
         QApplication.processEvents()
 
         # Инкрементальное обновление: добавление новых, обновление изменённых,
         # удаление отсутствующих в файле. Значительно быстрее полной замены
         # для больших справочников (47k+ строк).
-        inc_stats = self.db_mgr.update_split_prices_incremental(records)
-        self.db_mgr.save_split_prices_now()
+        inc_stats = self._db.update_split_prices_incremental(records)
+        self._db.save_split_prices_now()
 
         self._refresh_split_view()
         msg = (f"Загружено записей: {stats['imported']:,}\n"
@@ -1231,14 +1421,14 @@ class SmetaMainWindow(QMainWindow):
                f"Обновлено: {inc_stats['updated']}\n"
                f"Добавлено: {inc_stats['added']}\n"
                f"Удалено: {inc_stats['removed']}")
-        self.statusBar().showMessage(
+        self._status.showMessage(
             f"Сплит-форма: {stats['imported']:,} записей с НДС 22%"
         )
         QMessageBox.information(self, "Загрузка завершена", msg)
 
     def _on_split_load_error(self, error_msg):
         """Обработка ошибки при загрузке сплит-формы."""
-        self.statusBar().showMessage(f"Ошибка загрузки: {error_msg}")
+        self._status.showMessage(f"Ошибка загрузки: {error_msg}")
         QMessageBox.critical(self, "Ошибка загрузки", f"Не удалось загрузить файл:\n{error_msg}")
 
     def _on_split_load_finished(self):
@@ -1250,7 +1440,7 @@ class SmetaMainWindow(QMainWindow):
 
     def _export_split_prices(self):
         """Выгружает справочник цен из сплит-формы в Excel."""
-        df = self.db_mgr.get_split_prices()
+        df = self._db.get_split_prices()
         if df.empty:
             QMessageBox.warning(self, "Ошибка", "Справочник цен пуст. Сначала загрузите сплит-форму.")
             return
@@ -1265,7 +1455,7 @@ class SmetaMainWindow(QMainWindow):
 
         try:
             export_split_prices_to_excel(df, path)
-            self.statusBar().showMessage(f"Выгрузка: {path}")
+            self._status.showMessage(f"Выгрузка: {path}")
             QMessageBox.information(self, "Выгрузка", f"Справочник сохранён:\n{path}")
         except Exception as e:
             QMessageBox.critical(self, "Ошибка выгрузки", str(e))
@@ -1280,10 +1470,10 @@ class SmetaMainWindow(QMainWindow):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        self.db_mgr.clear_split_prices()
-        self.db_mgr.save_split_prices_now()
+        self._db.clear_split_prices()
+        self._db.save_split_prices_now()
         self._refresh_split_view()
-        self.statusBar().showMessage("Справочник цен очищен")
+        self._status.showMessage("Справочник цен очищен")
 
     def _split_record_at(self, view_row: int):
         """Возвращает запись таблицы сплит-формы по номеру строки в представлении.
@@ -1306,7 +1496,7 @@ class SmetaMainWindow(QMainWindow):
         name, unit из сплит-формы; price_2 = price_vat (с НДС 22%),
         price_1 = price_2 * koeff_material (коэффициент для материалов из настроек).
         """
-        sel = self.split_table.selectionModel().selectedRows()
+        sel = self._split_table_selection.selectedRows()
         if not sel:
             QMessageBox.warning(self, "Ошибка", "Выделите строки для переноса.")
             return
@@ -1331,10 +1521,10 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "В выделении нет корректных записей.")
             return
 
-        added, updated = self.db_mgr.upsert_materials_bulk(items)
-        self.db_mgr.flush()
+        added, updated = self._db.upsert_materials_bulk(items)
+        self._db.flush()
         self._refresh_materials_table()
-        self.statusBar().showMessage(f"Перенесено: добавлено {added}, обновлено {updated}")
+        self._status.showMessage(f"Перенесено: добавлено {added}, обновлено {updated}")
         QMessageBox.information(self, "Перенос завершён",
                                 f"Добавлено материалов: {added}\n"
                                 f"Обновлено материалов: {updated}")
@@ -1346,9 +1536,13 @@ class SmetaMainWindow(QMainWindow):
         установка ячеек не вызвала сохранение изменений в БД.
         """
         self.works_table.blockSignals(True)
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         self.works_table.setRowCount(len(df))
-        for i, row in df.iterrows():
+        # i — позиция строки таблицы, row — строка DataFrame (Series).
+        # У iterrows() индекс выводится как Hashable, а setItem() требует int,
+        # поэтому перебираем по позиционному диапазону, а строку берём через iloc.
+        for i in range(len(df)):
+            row = df.iloc[i]
             item_id = QTableWidgetItem(str(int(row['id'])))
             item_id.setFlags(item_id.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.works_table.setItem(i, 0, item_id)
@@ -1377,7 +1571,7 @@ class SmetaMainWindow(QMainWindow):
             row (int): Номер строки таблицы (позиция, не id записи).
             col (int): Номер столбца — не используется.
         """
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         if df.empty or row < 0 or row >= len(df):
             return
         rd = df.iloc[row]  # позиция строки таблицы соответствует позиции в df
@@ -1397,7 +1591,7 @@ class SmetaMainWindow(QMainWindow):
         col = item.column()
         if col == 0:
             return  # ID не редактируется
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         if df.empty or row >= len(df):
             return
         wid = int(df.iloc[row]['id'])
@@ -1406,33 +1600,33 @@ class SmetaMainWindow(QMainWindow):
         try:
             if col == 1:
                 if val:
-                    self.db_mgr.update_work(wid, name=val)
+                    self._db.update_work(wid, name=val)
             elif col == 2:
-                self.db_mgr.update_work(wid, unit=val)
+                self._db.update_work(wid, unit=val)
             elif col == 3:
-                price2 = to_float(self.works_table.item(row, 4).text())
+                price2 = to_float(_item(self.works_table, row, 4).text())
                 price1 = apply_price_koeff(to_float(val), price2, self.koeff_work)
-                self.db_mgr.update_work(wid, price_1=price1)
+                self._db.update_work(wid, price_1=price1)
                 # Форматируем отображение
                 self.works_table.blockSignals(True)
-                self.works_table.item(row, col).setText(f"{price1:.2f}")
+                _item(self.works_table, row, col).setText(f"{price1:.2f}")
                 self.works_table.blockSignals(False)
             elif col == 4:
                 price2 = to_float(val)
-                price1 = to_float(self.works_table.item(row, 3).text())
+                price1 = to_float(_item(self.works_table, row, 3).text())
                 new_price1 = apply_price_koeff(price1, price2, self.koeff_work)
-                self.db_mgr.update_work(wid, price_2=price2)
+                self._db.update_work(wid, price_2=price2)
                 self.works_table.blockSignals(True)
-                self.works_table.item(row, col).setText(f"{price2:.2f}")
+                _item(self.works_table, row, col).setText(f"{price2:.2f}")
                 if new_price1 != price1:
-                    self.db_mgr.update_work(wid, price_1=new_price1)
-                    self.works_table.item(row, 3).setText(f"{new_price1:.2f}")
+                    self._db.update_work(wid, price_1=new_price1)
+                    _item(self.works_table, row, 3).setText(f"{new_price1:.2f}")
                 self.works_table.blockSignals(False)
-            self.db_mgr.flush()
+            self._db.flush()
             self._refresh_works_combo()
             self._refresh_link_works_combo()
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка сохранения: {e}")
+            self._status.showMessage(f"Ошибка сохранения: {e}")
 
     def _add_work(self):
         """Добавляет работу из формы в базу и обновляет таблицы и списки.
@@ -1449,11 +1643,11 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Введите название работы.")
             return
         p1 = apply_price_koeff(p1, p2, self.koeff_work)
-        self.db_mgr.add_work(name, unit, p1, p2)
+        self._db.add_work(name, unit, p1, p2)
         self._refresh_works_table()
         self._refresh_works_combo()
         self._refresh_link_works_combo()
-        self.statusBar().showMessage(f"Добавлена работа: {name}")
+        self._status.showMessage(f"Добавлена работа: {name}")
         self._clear_ref_work_fields()
 
     def _update_work(self):
@@ -1468,7 +1662,7 @@ class SmetaMainWindow(QMainWindow):
         if row < 0:
             QMessageBox.warning(self, "Ошибка", "Выберите работу.")
             return
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         if df.empty or row >= len(df):
             return
         wid = int(df.iloc[row]['id'])
@@ -1477,13 +1671,13 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Введите название работы.")
             return
         p1 = apply_price_koeff(self.ref_work_price1.value(), self.ref_work_price2.value(), self.koeff_work)
-        self.db_mgr.update_work(wid, name=name, unit=self.ref_work_unit.text().strip(),
+        self._db.update_work(wid, name=name, unit=self.ref_work_unit.text().strip(),
                                 price_1=p1, price_2=self.ref_work_price2.value())
-        self.db_mgr.flush()
+        self._db.flush()
         self._refresh_works_table()
         self._refresh_works_combo()
         self._refresh_link_works_combo()
-        self.statusBar().showMessage(f"Обновлена работа: {name}")
+        self._status.showMessage(f"Обновлена работа: {name}")
 
     def _delete_work(self):
         """Удаляет выбранную в таблице работу вместе со всеми её связями.
@@ -1495,7 +1689,7 @@ class SmetaMainWindow(QMainWindow):
         if row < 0:
             QMessageBox.warning(self, "Ошибка", "Выберите работу.")
             return
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         if df.empty or row >= len(df):
             return
         name = df.iloc[row]['name']
@@ -1505,11 +1699,11 @@ class SmetaMainWindow(QMainWindow):
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                  QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        self.db_mgr.delete_work(wid)
+        self._db.delete_work(wid)
         self._refresh_works_table()
         self._refresh_works_combo()
         self._refresh_link_works_combo()
-        self.statusBar().showMessage(f"Удалена работа: {name}")
+        self._status.showMessage(f"Удалена работа: {name}")
 
     def _clear_ref_work_fields(self):
         """Очищает форму работы: название, единицу измерения и обе цены."""
@@ -1528,9 +1722,12 @@ class SmetaMainWindow(QMainWindow):
         установка значений не интерпретировалась как правка пользователем.
         """
         self.materials_table.blockSignals(True)
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         self.materials_table.setRowCount(len(df))
-        for i, row in df.iterrows():
+        # Перебор по позиционному диапазону: у iterrows() индекс выводится как
+        # Hashable, а setItem() требует int
+        for i in range(len(df)):
+            row = df.iloc[i]
             item_id = QTableWidgetItem(str(int(row['id'])))
             item_id.setFlags(item_id.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.materials_table.setItem(i, 0, item_id)
@@ -1555,7 +1752,7 @@ class SmetaMainWindow(QMainWindow):
             row (int): Номер строки таблицы (позиция, а не id записи).
             col (int): Номер колонки (не используется).
         """
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         if df.empty or row < 0 or row >= len(df):
             return
         rd = df.iloc[row]  # позиция строки таблицы соответствует позиции в df
@@ -1575,7 +1772,7 @@ class SmetaMainWindow(QMainWindow):
         col = item.column()
         if col == 0:
             return
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         if df.empty or row >= len(df):
             return
         mid = int(df.iloc[row]['id'])
@@ -1584,30 +1781,30 @@ class SmetaMainWindow(QMainWindow):
         try:
             if col == 1:
                 if val:
-                    self.db_mgr.update_material(mid, name=val)
+                    self._db.update_material(mid, name=val)
             elif col == 2:
-                self.db_mgr.update_material(mid, unit=val)
+                self._db.update_material(mid, unit=val)
             elif col == 3:
-                price2 = to_float(self.materials_table.item(row, 4).text())
+                price2 = to_float(_item(self.materials_table, row, 4).text())
                 price1 = apply_price_koeff(to_float(val), price2, self.koeff_material)
-                self.db_mgr.update_material(mid, price_1=price1)
+                self._db.update_material(mid, price_1=price1)
                 self.materials_table.blockSignals(True)
-                self.materials_table.item(row, col).setText(f"{price1:.2f}")
+                _item(self.materials_table, row, col).setText(f"{price1:.2f}")
                 self.materials_table.blockSignals(False)
             elif col == 4:
                 price2 = to_float(val)
-                price1 = to_float(self.materials_table.item(row, 3).text())
+                price1 = to_float(_item(self.materials_table, row, 3).text())
                 new_price1 = apply_price_koeff(price1, price2, self.koeff_material)
-                self.db_mgr.update_material(mid, price_2=price2)
+                self._db.update_material(mid, price_2=price2)
                 self.materials_table.blockSignals(True)
-                self.materials_table.item(row, col).setText(f"{price2:.2f}")
+                _item(self.materials_table, row, col).setText(f"{price2:.2f}")
                 if new_price1 != price1:
-                    self.db_mgr.update_material(mid, price_1=new_price1)
-                    self.materials_table.item(row, 3).setText(f"{new_price1:.2f}")
+                    self._db.update_material(mid, price_1=new_price1)
+                    _item(self.materials_table, row, 3).setText(f"{new_price1:.2f}")
                 self.materials_table.blockSignals(False)
-            self.db_mgr.flush()
+            self._db.flush()
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка сохранения: {e}")
+            self._status.showMessage(f"Ошибка сохранения: {e}")
 
     def _add_material(self):
         """Добавляет материал из формы в базу и очищает форму.
@@ -1624,9 +1821,9 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Введите название материала.")
             return
         p1 = apply_price_koeff(p1, p2, self.koeff_material)
-        self.db_mgr.add_material(name, unit, p1, p2)
+        self._db.add_material(name, unit, p1, p2)
         self._refresh_materials_table()
-        self.statusBar().showMessage(f"Добавлен материал: {name}")
+        self._status.showMessage(f"Добавлен материал: {name}")
         self._clear_ref_mat_fields()
 
     def _update_material(self):
@@ -1640,7 +1837,7 @@ class SmetaMainWindow(QMainWindow):
         if row < 0:
             QMessageBox.warning(self, "Ошибка", "Выберите материал.")
             return
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         if df.empty or row >= len(df):
             return
         mid = int(df.iloc[row]['id'])
@@ -1649,10 +1846,10 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Введите название материала.")
             return
         p1 = apply_price_koeff(self.ref_mat_price1.value(), self.ref_mat_price2.value(), self.koeff_material)
-        self.db_mgr.update_material(mid, name=name, unit=self.ref_mat_unit.text().strip(),
+        self._db.update_material(mid, name=name, unit=self.ref_mat_unit.text().strip(),
                                      price_1=p1, price_2=self.ref_mat_price2.value())
         self._refresh_materials_table()
-        self.statusBar().showMessage(f"Обновлён материал: {name}")
+        self._status.showMessage(f"Обновлён материал: {name}")
 
     def _delete_material(self):
         """Удаляет выбранный в таблице материал после подтверждения пользователем."""
@@ -1660,7 +1857,7 @@ class SmetaMainWindow(QMainWindow):
         if row < 0:
             QMessageBox.warning(self, "Ошибка", "Выберите материал.")
             return
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         if df.empty or row >= len(df):
             return
         name = df.iloc[row]['name']
@@ -1670,9 +1867,9 @@ class SmetaMainWindow(QMainWindow):
                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                  QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        self.db_mgr.delete_material(mid)
+        self._db.delete_material(mid)
         self._refresh_materials_table()
-        self.statusBar().showMessage(f"Удалён материал: {name}")
+        self._status.showMessage(f"Удалён материал: {name}")
 
     def _clear_ref_mat_fields(self):
         """Очищает форму материала: название, единицу измерения и обе цены."""
@@ -1690,7 +1887,7 @@ class SmetaMainWindow(QMainWindow):
         Текущий выбор сохраняется, если такая работа ещё присутствует
         в справочнике; иначе выбирается первая работа из списка.
         """
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         names = df['name'].tolist() if not df.empty else []
         cur = self.link_work_combo.currentText()
         self.link_work_combo.blockSignals(True)
@@ -1712,7 +1909,7 @@ class SmetaMainWindow(QMainWindow):
         wn = self.link_work_combo.currentText().strip()
         unit = ""
         if wn:
-            work = self.db_mgr.get_work_by_name(wn)
+            work = self._db.get_work_by_name(wn)
             if work is not None:
                 unit = str(work['unit']).strip()
                 if unit.lower() in ("nan", "none"):
@@ -1732,7 +1929,7 @@ class SmetaMainWindow(QMainWindow):
             self.links_table.setRowCount(0)
             self.links_table.blockSignals(False)
             return
-        wd = self.db_mgr.get_work_with_materials(wn)
+        wd = self._db.get_work_with_materials(wn)
         if wd is None:
             self.links_table.setRowCount(0)
             self.links_table.blockSignals(False)
@@ -1771,49 +1968,49 @@ class SmetaMainWindow(QMainWindow):
             return
 
         wn = self.link_work_combo.currentText().strip()
-        mn = self.links_table.item(row, 0).text() if self.links_table.item(row, 0) else ""
+        mn = _item(self.links_table, row, 0).text() if self.links_table.item(row, 0) else ""
         if not wn or not mn:
             return
 
-        work = self.db_mgr.get_work_by_name(wn)
-        mat = self.db_mgr.get_material_by_name(mn)
+        work = self._db.get_work_by_name(wn)
+        mat = self._db.get_material_by_name(mn)
         if work is None or mat is None:
             return
 
-        work_id = int(work['id'])
-        mat_id = int(mat['id'])
+        work_id = int(_series_value(work, 'id'))
+        mat_id = int(_series_value(mat, 'id'))
 
         try:
             if col == 6:
                 # Чекбокс округления
                 round_up = item.checkState() == Qt.CheckState.Checked
-                cons1 = to_float(self.links_table.item(row, 2).text())
-                cons2 = to_float(self.links_table.item(row, 3).text())
-                self.db_mgr.add_work_material_link(work_id, mat_id, cons1, cons2, round_up)
-                self.db_mgr.flush()
-                self.statusBar().showMessage(f"Округление {'вкл' if round_up else 'выкл'}: {mn}")
+                cons1 = to_float(_item(self.links_table, row, 2).text())
+                cons2 = to_float(_item(self.links_table, row, 3).text())
+                self._db.add_work_material_link(work_id, mat_id, cons1, cons2, round_up)
+                self._db.flush()
+                self._status.showMessage(f"Округление {'вкл' if round_up else 'выкл'}: {mn}")
                 return
 
             val = to_float(item.text())
 
             if col == 2:
-                self.db_mgr.add_work_material_link(work_id, mat_id, val,
-                                                    to_float(self.links_table.item(row, 3).text()))
+                self._db.add_work_material_link(work_id, mat_id, val,
+                                                    to_float(_item(self.links_table, row, 3).text()))
             elif col == 3:
-                self.db_mgr.add_work_material_link(work_id, mat_id,
-                                                    to_float(self.links_table.item(row, 2).text()), val)
+                self._db.add_work_material_link(work_id, mat_id,
+                                                    to_float(_item(self.links_table, row, 2).text()), val)
             elif col == 4:
-                price2 = to_float(self.links_table.item(row, 5).text())
+                price2 = to_float(_item(self.links_table, row, 5).text())
                 val = apply_price_koeff(val, price2, self.koeff_material)
-                self.db_mgr.update_material(mat_id, price_1=val)
+                self._db.update_material(mat_id, price_1=val)
             elif col == 5:
-                price1 = to_float(self.links_table.item(row, 4).text())
+                price1 = to_float(_item(self.links_table, row, 4).text())
                 new_price1 = apply_price_koeff(price1, val, self.koeff_material)
-                self.db_mgr.update_material(mat_id, price_2=val)
+                self._db.update_material(mat_id, price_2=val)
                 if new_price1 != price1:
-                    self.db_mgr.update_material(mat_id, price_1=new_price1)
+                    self._db.update_material(mat_id, price_1=new_price1)
                     self.links_table.blockSignals(True)
-                    self.links_table.item(row, 4).setText(f"{new_price1:.2f}")
+                    _item(self.links_table, row, 4).setText(f"{new_price1:.2f}")
                     self.links_table.blockSignals(False)
 
             # Форматируем отображение
@@ -1821,9 +2018,9 @@ class SmetaMainWindow(QMainWindow):
             item.setText(f"{val:.2f}" if col in (4, 5) else f"{val:.3f}")
             self.links_table.blockSignals(False)
 
-            self.db_mgr.flush()
+            self._db.flush()
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка сохранения: {e}")
+            self._status.showMessage(f"Ошибка сохранения: {e}")
 
     def _add_link(self):
         """Добавляет связь работа→материал через серию диалогов выбора.
@@ -1835,7 +2032,7 @@ class SmetaMainWindow(QMainWindow):
         if not wn:
             QMessageBox.warning(self, "Ошибка", "Выберите работу.")
             return
-        df = self.db_mgr.get_materials()
+        df = self._db.get_materials()
         if df.empty:
             QMessageBox.warning(self, "Ошибка", "Нет материалов в справочнике.")
             return
@@ -1843,8 +2040,8 @@ class SmetaMainWindow(QMainWindow):
         mat_name, ok = QInputDialog.getItem(self, "Выбор материала", "Материал:", mat_names, 0, False)
         if not ok:
             return
-        work = self.db_mgr.get_work_by_name(wn)
-        mat = self.db_mgr.get_material_by_name(mat_name)
+        work = self._db.get_work_by_name(wn)
+        mat = self._db.get_material_by_name(mat_name)
         if work is None or mat is None:
             QMessageBox.critical(self, "Ошибка", "Не найдена работа или материал.")
             return
@@ -1854,9 +2051,9 @@ class SmetaMainWindow(QMainWindow):
         c2, ok2 = QInputDialog.getDouble(self, "Расход В2", "Норма расхода В2:", 0.0, 0, 999999, 3)
         if not ok2:
             return
-        self.db_mgr.add_work_material_link(int(work['id']), int(mat['id']), c1, c2)
+        self._db.add_work_material_link(int(_series_value(work, 'id')), int(_series_value(mat, 'id')), c1, c2)
         self._refresh_links_table()
-        self.statusBar().showMessage(f"Связь: {wn} → {mat_name}")
+        self._status.showMessage(f"Связь: {wn} → {mat_name}")
 
     def _remove_link(self):
         """Удаляет связь между выбранной работой и материалом из строки таблицы."""
@@ -1865,16 +2062,16 @@ class SmetaMainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Выберите связь.")
             return
         wn = self.link_work_combo.currentText().strip()
-        mn = self.links_table.item(row, 0).text() if self.links_table.item(row, 0) else ""
+        mn = _item(self.links_table, row, 0).text() if self.links_table.item(row, 0) else ""
         if not wn or not mn:
             return
-        work = self.db_mgr.get_work_by_name(wn)
-        mat = self.db_mgr.get_material_by_name(mn)
+        work = self._db.get_work_by_name(wn)
+        mat = self._db.get_material_by_name(mn)
         if work is None or mat is None:
             return
-        self.db_mgr.remove_work_material_link(int(work['id']), int(mat['id']))
+        self._db.remove_work_material_link(int(_series_value(work, 'id')), int(_series_value(mat, 'id')))
         self._refresh_links_table()
-        self.statusBar().showMessage(f"Связь удалена: {wn} → {mn}")
+        self._status.showMessage(f"Связь удалена: {wn} → {mn}")
 
     # =======================================================================
     # ComboBox
@@ -1886,7 +2083,7 @@ class SmetaMainWindow(QMainWindow):
         иначе выбирается первая работа. Список справочника также запоминается
         в self.works_combo_list.
         """
-        df = self.db_mgr.get_works()
+        df = self._db.get_works()
         names = df['name'].tolist() if not df.empty else []
         cur = self.work_combo.currentText()
         self.work_combo.blockSignals(True)
@@ -1907,10 +2104,10 @@ class SmetaMainWindow(QMainWindow):
         """
         if not text:
             return
-        work = self.db_mgr.get_work_by_name(text)
+        work = self._db.get_work_by_name(text)
         if work is not None:
-            self.price1_label.setText(f"{float(work['price_1']):.2f}")
-            self.price2_label.setText(f"{float(work['price_2']):.2f}")
+            self.price1_label.setText(f"{float(_series_value(work, 'price_1')):.2f}")
+            self.price2_label.setText(f"{float(_series_value(work, 'price_2')):.2f}")
 
     # =======================================================================
     # Действия со сметой
@@ -1937,22 +2134,87 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows.extend(block)
         self._save_draft("row_add_delete")
         self._update_table_from_rows()
-        self.statusBar().showMessage(f"Добавлена: {work_name} (объём: {vol})")
+        self._status.showMessage(f"Добавлена: {work_name} (объём: {vol})")
 
     def _show_section_dialog(self):
-        """Открывает диалог управления разделами и перестраивает смету.
+        """Открывает диалог управления разделами и применяет изменения.
 
-        Если диалог принят, состояние кладётся в undo-стек, список разделов
-        заменяется, смета перестраивается с новыми разделами и сохраняется
-        в черновик.
+        Новые разделы вставляются выше или ниже выбранной строки сметы
+        (в диалоге выбирается положение). Если строка не выбрана, раздел
+        добавляется в начало сметы. Удалённые разделы убираются из строк
+        сметы, остальные строки сохраняют свои позиции. Предыдущее состояние
+        кладётся в undo-стек, изменения сохраняются в черновик.
         """
-        dlg = SectionDialog(self.sections, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._push_undo_state()
-            self.sections = dlg.get_sections()
-            self._rebuild_with_sections()
-            self._save_draft("section_create")
-            self._update_table_from_rows()
+        sel = self._smeta_table_selection.selectedRows()
+        anchor_row = sel[0].row() if sel else self.smeta_table.currentRow()
+        anchor_row = anchor_row if 0 <= anchor_row < len(self.smeta_rows) else None
+
+        anchor_obj = None
+        anchor_text = ""
+        if anchor_row is not None:
+            anchor_obj = self.smeta_rows[anchor_row]
+            anchor_text = str(anchor_obj[1]).strip() if len(anchor_obj) > 1 else ""
+
+        dlg = SectionDialog(self.sections, self, anchor_row=anchor_row, anchor_text=anchor_text)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        added = dlg.get_added_sections()
+        removed = dlg.get_removed_sections()
+        new_sections = dlg.get_sections()
+        position = dlg.get_insert_position()
+        if not added and not removed and new_sections == self.sections:
+            return
+
+        if added and anchor_row is not None:
+            can_insert = (self._can_insert_section_below(anchor_row) if position == "below"
+                          else self._can_insert_section_above(anchor_row))
+            if not can_insert:
+                QMessageBox.warning(
+                    self, "Разделы",
+                    "Нельзя вставить раздел в середину блока работы.\n"
+                    "Выберите строку работы, итога по узлу или раздела."
+                )
+                return
+
+        self._push_undo_state()
+
+        if removed:
+            removed_set = set(removed)
+            self.smeta_rows = [
+                r for r in self.smeta_rows
+                if not (is_section(str(r[1]).strip()) and clean_name(str(r[1]).strip()) in removed_set)
+            ]
+
+        if added:
+            section_rows = [
+                ("", f"{SECTION_PREFIX}{name}", "", "", "", "", "", "", "", "", "")
+                for name in added
+            ]
+            if anchor_row is None:
+                insert_at = 0
+            else:
+                # Якорь ищем по объекту строки: удаление разделов могло
+                # сдвинуть номера строк, но сами кортежи сохранены.
+                insert_at = next((i for i, r in enumerate(self.smeta_rows) if r is anchor_obj), 0)
+                if position == "below":
+                    insert_at += 1
+            self.smeta_rows[insert_at:insert_at] = section_rows
+
+        self.sections = new_sections
+        self.smeta_rows = rebuild_smeta(self.smeta_rows)
+        self._update_table_from_rows()
+        self._save_draft("section_create")
+
+        if added:
+            if anchor_row is None:
+                where = "в начало сметы"
+            else:
+                where = "выше" if position == "above" else "ниже"
+                where += " выбранной строки"
+            self._status.showMessage(f"Раздел(ы) добавлены {where}")
+        elif removed:
+            self._status.showMessage("Раздел(ы) удалены")
 
     def _show_startup_db_dialog(self):
         """Показывает диалог выбора базы данных при запуске, если настройки недоступны.
@@ -1998,41 +2260,11 @@ class SmetaMainWindow(QMainWindow):
                 os.makedirs(new_folder, exist_ok=True)
                 self._switch_database(new_folder, new_name)
 
-                self.statusBar().showMessage(f"База создана: {os.path.join(new_folder, new_name + '.db')}")
+                self._status.showMessage(f"База создана: {os.path.join(new_folder, new_name + '.db')}")
                 QMessageBox.information(self, "База создана",
                                        f"Новая база данных создана:\n{os.path.join(new_folder, new_name + '.db')}")
             except Exception as e:
                 QMessageBox.critical(self, "Ошибка создания базы", str(e))
-
-    def _rebuild_with_sections(self):
-        """Пересобирает self.smeta_rows: сначала разделы, затем остальные строки.
-
-        Существующие строки-разделы удаляются, вместо них в начало ставятся
-        строки для каждого названия из self.sections. Пересчёт значений
-        при этом не выполняется — только порядок строк.
-        """
-        filtered = [r for r in self.smeta_rows if not is_section(str(r[1]))]
-        new_rows = []
-        for sec in self.sections:
-            new_rows.append(("", f"{SECTION_PREFIX}{sec}", "", "", "", "", "", "", "", "", ""))
-        new_rows.extend(filtered)
-        self.smeta_rows = new_rows
-
-    def _add_expense_row(self):
-        """Добавляет строки дополнительных расходов в смету.
-        
-        Добавляет строки «Накладные и транспортные расходы» и «Бетононасос»
-        со значениями из соответствующих переменных экземпляра. После добавления
-        сохраняет черновик и обновляет таблицу сметы.
-        """
-        self.smeta_rows.append(("Накладные и транспортные расходы", "", "", "",
-                                self.extra_overhead1, "", "", "",
-                                self.extra_overhead2, "", ""))
-        self.smeta_rows.append(("Бетононасос", "", "", "",
-                                self.extra_betonopump1, "", "", "",
-                                self.extra_betonopump2, "", ""))
-        self._save_draft("row_add_delete")
-        self._update_table_from_rows()
 
     def _recalc_smeta(self):
         """Полностью пересчитывает смету по актуальным данным справочника.
@@ -2067,9 +2299,9 @@ class SmetaMainWindow(QMainWindow):
         self._push_undo_state()
         if self.db_mgr is not None:
             try:
-                self.db_mgr.flush()
+                self._db.flush()
             except Exception as e:
-                self.statusBar().showMessage(f"Не удалось сохранить базу: {e}")
+                self._status.showMessage(f"Не удалось сохранить базу: {e}")
 
         if use_reference:
             self.smeta_rows = resync_smeta_with_db(self.smeta_rows, None, self.db_mgr)
@@ -2083,7 +2315,7 @@ class SmetaMainWindow(QMainWindow):
 
         self._update_table_from_rows()
         self._save_draft("recalc")
-        self.statusBar().showMessage(message)
+        self._status.showMessage(message)
 
     def _ask_recalc_source(self):
         """Спрашивает у пользователя источник данных для пересчёта сметы.
@@ -2137,7 +2369,7 @@ class SmetaMainWindow(QMainWindow):
         self._update_table_from_rows()
         self._update_totals()
         self._save_draft("row_add_delete")
-        self.statusBar().showMessage("Смета очищена")
+        self._status.showMessage("Смета очищена")
 
     # =======================================================================
     # Обновление таблицы и итогов
@@ -2268,7 +2500,7 @@ class SmetaMainWindow(QMainWindow):
             self.smeta_rows = rebuild_smeta(self.smeta_rows)
             self._update_table_from_rows()
             self._save_draft("cell_edit")
-            self.statusBar().showMessage(f"Изменено: {CALC_HEADERS[col]} = {val}")
+            self._status.showMessage(f"Изменено: {CALC_HEADERS[col]} = {val}")
 
     # =======================================================================
     # Контекстное меню
@@ -2297,7 +2529,7 @@ class SmetaMainWindow(QMainWindow):
         menu.addAction(act_delete)
 
         # Пункты создания разделов
-        sel = self.smeta_table.selectionModel().selectedRows()
+        sel = self._smeta_table_selection.selectedRows()
         if sel:
             r = sel[0].row()
             if 0 <= r < len(self.smeta_rows):
@@ -2317,7 +2549,7 @@ class SmetaMainWindow(QMainWindow):
                 act_below.triggered.connect(lambda: self._create_section_below(r))
                 menu.addAction(act_below)
 
-        menu.exec(self.smeta_table.viewport().mapToGlobal(pos))
+        menu.exec(self._smeta_viewport.mapToGlobal(pos))
 
     def _can_insert_section_above(self, row: int) -> bool:
         """Проверяет, можно ли вставить раздел выше строки.
@@ -2393,7 +2625,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
         self._save_draft("section_create")
-        self.statusBar().showMessage(f"Раздел создан выше строки {row + 1}")
+        self._status.showMessage(f"Раздел создан выше строки {row + 1}")
 
     def _create_section_below(self, row: int):
         """Создаёт новый раздел ниже указанной строки."""
@@ -2414,7 +2646,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
         self._save_draft("section_create")
-        self.statusBar().showMessage(f"Раздел создан ниже строки {row + 1}")
+        self._status.showMessage(f"Раздел создан ниже строки {row + 1}")
 
     def _copy_cell(self):
         """Запоминает значение выделенной ячейки сметы для последующей вставки.
@@ -2430,7 +2662,7 @@ class SmetaMainWindow(QMainWindow):
             return
         self.copied_value = self.smeta_rows[r][c] if c < len(self.smeta_rows[r]) else None
         self.copied_row = r
-        self.statusBar().showMessage("Значение скопировано")
+        self._status.showMessage("Значение скопировано")
 
     def _paste_cell(self):
         """Вставляет запомненное значение в выделенную ячейку и пересчитывает смету.
@@ -2467,7 +2699,7 @@ class SmetaMainWindow(QMainWindow):
         «ИТОГО ПО УЗЛУ». Если выделен только материал — удаляется только он.
         Разделы и итоговые строки удаляются по отдельности.
         """
-        selected = {idx.row() for idx in self.smeta_table.selectionModel().selectedRows()}
+        selected = {idx.row() for idx in self._smeta_table_selection.selectedRows()}
         if not selected:
             return
 
@@ -2500,7 +2732,7 @@ class SmetaMainWindow(QMainWindow):
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
         self._update_table_from_rows()
         self._save_draft("row_add_delete")
-        self.statusBar().showMessage(f"Удалено строк: {len(to_delete)}")
+        self._status.showMessage(f"Удалено строк: {len(to_delete)}")
 
     # =======================================================================
     # Черновик
@@ -2545,7 +2777,7 @@ class SmetaMainWindow(QMainWindow):
         if not self._draft_dirty:
             return
         self._save_draft_now()
-        self.statusBar().showMessage(
+        self._status.showMessage(
             f"Черновик автосохранён (каждые {self.autosave_interval_min} мин)")
 
     def _save_draft(self, event="any"):
@@ -2590,7 +2822,7 @@ class SmetaMainWindow(QMainWindow):
                 json.dump(draft, f, ensure_ascii=False, indent=2)
             self._draft_dirty = False
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка сохранения черновика: {e}")
+            self._status.showMessage(f"Ошибка сохранения черновика: {e}")
 
     def _load_draft(self):
         """Загружает черновик сметы и запоминает его состояние на момент запуска.
@@ -2618,9 +2850,9 @@ class SmetaMainWindow(QMainWindow):
             if current is None:
                 return
             self._restore_state(current)
-            self.statusBar().showMessage("Черновик восстановлен")
+            self._status.showMessage("Черновик восстановлен")
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка загрузки черновика: {e}")
+            self._status.showMessage(f"Ошибка загрузки черновика: {e}")
 
     def _restore_startup_draft(self):
         """Откатывает файл черновика к состоянию на момент запуска приложения.
@@ -2640,7 +2872,7 @@ class SmetaMainWindow(QMainWindow):
                 with open(draft_path, 'wb') as f:
                     f.write(self._startup_draft_snapshot)
         except Exception as e:
-            self.statusBar().showMessage(f"Ошибка отката черновика: {e}")
+            self._status.showMessage(f"Ошибка отката черновика: {e}")
 
     def _refresh_startup_draft_snapshot(self):
         """Обновляет снимок черновика для текущей базы данных.
@@ -2670,7 +2902,7 @@ class SmetaMainWindow(QMainWindow):
         """Открывает диалог сохранения сметы в Excel."""
         if not self._do_export_to_excel():
             return
-        self.statusBar().showMessage("Экспорт завершён")
+        self._status.showMessage("Экспорт завершён")
         QMessageBox.information(self, "Экспорт", "Смета экспортирована успешно.")
 
     def _import_from_excel(self):
@@ -2751,7 +2983,7 @@ class SmetaMainWindow(QMainWindow):
             self._refresh_works_combo()
             self._refresh_link_works_combo()
 
-            self.statusBar().showMessage(f"Импорт: {path}")
+            self._status.showMessage(f"Импорт: {path}")
             msg = f"Смета импортирована:\n{path}"
             if meta_stats:
                 w_added, m_added, l_added = meta_stats
@@ -2790,45 +3022,48 @@ class SmetaMainWindow(QMainWindow):
 
         for rec in records:
             work_name = rec['work']
-            work = self.db_mgr.get_work_by_name(work_name)
+            work = self._db.get_work_by_name(work_name)
             if work is None:
                 wp1 = apply_price_koeff(rec['work_price_1'], rec['work_price_2'], self.koeff_work)
-                work_id = self.db_mgr.add_work(work_name, rec['work_unit'], wp1, rec['work_price_2'])
+                work_id = self._db.add_work(work_name, rec['work_unit'], wp1, rec['work_price_2'])
                 works_added += 1
             else:
-                work_id = int(work['id'])
+                work_id = int(_series_value(work, 'id'))
 
             mat_name = rec['material']
             if not mat_name:
                 continue
-            mat = self.db_mgr.get_material_by_name(mat_name)
+            mat = self._db.get_material_by_name(mat_name)
             if mat is None:
                 mp1 = apply_price_koeff(rec['mat_price_1'], rec['mat_price_2'], self.koeff_material)
-                mat_id = self.db_mgr.add_material(mat_name, rec['mat_unit'], mp1, rec['mat_price_2'])
+                mat_id = self._db.add_material(mat_name, rec['mat_unit'], mp1, rec['mat_price_2'])
                 materials_added += 1
             else:
-                mat_id = int(mat['id'])
+                mat_id = int(_series_value(mat, 'id'))
 
-            if self.db_mgr.has_work_material_link(work_id, mat_id):
+            if self._db.has_work_material_link(work_id, mat_id):
                 continue
-            self.db_mgr.add_work_material_link(work_id, mat_id, rec['consumption_1'],
+            self._db.add_work_material_link(work_id, mat_id, rec['consumption_1'],
                                                rec['consumption_2'], rec['round_up'])
             links_added += 1
 
         if works_added or materials_added or links_added:
-            self.db_mgr.flush()
+            self._db.flush()
         return works_added, materials_added, links_added
 
     # =======================================================================
     # Закрытие
     # =======================================================================
-    def closeEvent(self, event):
+    def closeEvent(self, a0):
         """Сохраняет черновик и состояние окна при закрытии.
 
         Если выбран режим «Выйти без сохранения» (`_skip_draft_save_on_close`),
         черновик не сохраняется, а файл откатывается к состоянию на момент
         запуска. Параметры интерфейса (ширины колонок, геометрия, настройки)
         и база данных сохраняются в любом случае.
+
+        Имя параметра совпадает с базовым (``QWidget.closeEvent``) — иначе
+        статический анализатор считает переопределение несовместимым.
         """
         # Останавливаем таймеры, чтобы они не обращались к удалённым виджетам
         self.killTimer(self.datetime_timer)
@@ -2851,7 +3086,8 @@ class SmetaMainWindow(QMainWindow):
         if self.db_mgr:
             self.db_mgr.flush()
             self.db_mgr.close()
-        event.accept()
+        if a0 is not None:
+            a0.accept()
 
 
     # =======================================================================
@@ -2870,14 +3106,14 @@ class SmetaMainWindow(QMainWindow):
         всех статей доп. расходов (накладные, подъёмные, вывоз мусора, бетононасос).
         Вызывается при загрузке черновика, импорте из Excel и восстановлении состояния.
         """
-        self.extra_table.item(0, 1).setText(f"{self.extra_overhead1:.2f}")
-        self.extra_table.item(0, 2).setText(f"{self.extra_overhead2:.2f}")
-        self.extra_table.item(1, 1).setText(f"{self.extra_lifting1:.2f}")
-        self.extra_table.item(1, 2).setText(f"{self.extra_lifting2:.2f}")
-        self.extra_table.item(2, 1).setText(f"{self.extra_trash1:.2f}")
-        self.extra_table.item(2, 2).setText(f"{self.extra_trash2:.2f}")
-        self.extra_table.item(3, 1).setText(f"{self.extra_betonopump1:.2f}")
-        self.extra_table.item(3, 2).setText(f"{self.extra_betonopump2:.2f}")
+        _item(self.extra_table, 0, 1).setText(f"{self.extra_overhead1:.2f}")
+        _item(self.extra_table, 0, 2).setText(f"{self.extra_overhead2:.2f}")
+        _item(self.extra_table, 1, 1).setText(f"{self.extra_lifting1:.2f}")
+        _item(self.extra_table, 1, 2).setText(f"{self.extra_lifting2:.2f}")
+        _item(self.extra_table, 2, 1).setText(f"{self.extra_trash1:.2f}")
+        _item(self.extra_table, 2, 2).setText(f"{self.extra_trash2:.2f}")
+        _item(self.extra_table, 3, 1).setText(f"{self.extra_betonopump1:.2f}")
+        _item(self.extra_table, 3, 2).setText(f"{self.extra_betonopump2:.2f}")
 
     def _on_extra_table_changed(self, row, col):
         """Слот, вызываемый при изменении ячейки таблицы дополнительных расходов.
@@ -2890,14 +3126,14 @@ class SmetaMainWindow(QMainWindow):
             col (int): индекс изменённой колонки (не используется, читаются все колонки).
         """
         self._push_undo_state()
-        self.extra_overhead1 = to_float(self.extra_table.item(0, 1).text())
-        self.extra_overhead2 = to_float(self.extra_table.item(0, 2).text())
-        self.extra_lifting1 = to_float(self.extra_table.item(1, 1).text())
-        self.extra_lifting2 = to_float(self.extra_table.item(1, 2).text())
-        self.extra_trash1 = to_float(self.extra_table.item(2, 1).text())
-        self.extra_trash2 = to_float(self.extra_table.item(2, 2).text())
-        self.extra_betonopump1 = to_float(self.extra_table.item(3, 1).text())
-        self.extra_betonopump2 = to_float(self.extra_table.item(3, 2).text())
+        self.extra_overhead1 = to_float(_item(self.extra_table, 0, 1).text())
+        self.extra_overhead2 = to_float(_item(self.extra_table, 0, 2).text())
+        self.extra_lifting1 = to_float(_item(self.extra_table, 1, 1).text())
+        self.extra_lifting2 = to_float(_item(self.extra_table, 1, 2).text())
+        self.extra_trash1 = to_float(_item(self.extra_table, 2, 1).text())
+        self.extra_trash2 = to_float(_item(self.extra_table, 2, 2).text())
+        self.extra_betonopump1 = to_float(_item(self.extra_table, 3, 1).text())
+        self.extra_betonopump2 = to_float(_item(self.extra_table, 3, 2).text())
         self._save_draft("extra_change")
         self._update_totals()
 
@@ -2914,7 +3150,7 @@ class SmetaMainWindow(QMainWindow):
         """
         if col == 0:
             return  # текстовое поле — не редактируем
-        current_text = self.extra_table.item(row, col).text()
+        current_text = _item(self.extra_table, row, col).text()
         current_val = to_float(current_text)
 
         spin = QDoubleSpinBox(self)
@@ -2924,10 +3160,13 @@ class SmetaMainWindow(QMainWindow):
         spin.setFixedWidth(140)
         spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        # Позиционируем spin над ячейкой
-        rect = self.extra_table.cellRect(row, col)
-        header_h = self.extra_table.horizontalHeader().height()
-        viewport = self.extra_table.viewport()
+        # Позиционируем spin над ячейкой.
+        # У QTableWidget нет cellRect(), но есть visualRect() — он возвращает
+        # QRect ячейки в координатах вьюпорта (для ячеек без содержимого
+        # visualItemRect() вернул бы пустой прямоугольник).
+        rect = self.extra_table.visualRect(self._extra_model.index(row, col))
+        header_h = self._extra_hheader.height()
+        viewport = self._extra_viewport
         pos = self.extra_table.mapToGlobal(viewport.pos() + rect.topLeft())
 
         spin.move(pos.x(), pos.y() + header_h - 2)
@@ -2937,7 +3176,7 @@ class SmetaMainWindow(QMainWindow):
         def on_spin_finished():
             """Завершает редактирование: записывает значение и удаляет spinbox."""
             val = spin.value()
-            self.extra_table.item(row, col).setText(f"{val:.2f}")
+            _item(self.extra_table, row, col).setText(f"{val:.2f}")
             self.extra_table.cellChanged.emit(row, col)
             spin.deleteLater()
 
@@ -3242,7 +3481,7 @@ class SmetaMainWindow(QMainWindow):
             self._apply_autosave_settings()
             self._update_koeff_label()
             self._save_settings()
-            self.statusBar().showMessage("Настройки сохранены")
+            self._status.showMessage("Настройки сохранены")
 
     # =======================================================================
     # Undo / Redo
@@ -3273,7 +3512,7 @@ class SmetaMainWindow(QMainWindow):
         верхнее состояние из undo-стека. Пустой стек — сообщение в статус-баре.
         """
         if not self._undo_stack:
-            self.statusBar().showMessage("Нечего отменять")
+            self._status.showMessage("Нечего отменять")
             return
         state = self._undo_stack.pop()
         self._redo_stack.append({
@@ -3287,7 +3526,7 @@ class SmetaMainWindow(QMainWindow):
             'local_edits': self._smeta_local_edits,
         })
         self._restore_state(state)
-        self.statusBar().showMessage("Действие отменено (Ctrl+Z)")
+        self._status.showMessage("Действие отменено (Ctrl+Z)")
 
     def _redo(self):
         """Повторяет ранее отменённое действие (Ctrl+Y).
@@ -3296,7 +3535,7 @@ class SmetaMainWindow(QMainWindow):
         верхнее состояние из redo-стека. Пустой стек — сообщение в статус-баре.
         """
         if not self._redo_stack:
-            self.statusBar().showMessage("Нечего повторять")
+            self._status.showMessage("Нечего повторять")
             return
         state = self._redo_stack.pop()
         self._undo_stack.append({
@@ -3310,7 +3549,7 @@ class SmetaMainWindow(QMainWindow):
             'local_edits': self._smeta_local_edits,
         })
         self._restore_state(state)
-        self.statusBar().showMessage("Действие повторено (Ctrl+Y)")
+        self._status.showMessage("Действие повторено (Ctrl+Y)")
 
     def _restore_state(self, state):
         """Восстанавливает состояние сметы из сохранённого словаря.
@@ -3348,8 +3587,66 @@ class SmetaMainWindow(QMainWindow):
 
         Пользователю предлагаются три варианта: пустая смета, смета из базы
         данных или отмена (при отмене или закрытии диалога ничего не меняется).
+        При выборе «Смета из базы данных» в смету добавляются все работы
+        справочника с объёмом 1. Предыдущее состояние сохраняется в undo-стек.
         """
-        pass
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Новая смета")
+        msg.setText(
+            "Как создать новую смету?\n\n"
+            "Текущая смета будет заменена (можно отменить через Ctrl+Z)."
+        )
+        msg.setIcon(QMessageBox.Icon.Question)
+        btn_empty = msg.addButton("Пустая смета", QMessageBox.ButtonRole.AcceptRole)
+        btn_from_db = msg.addButton("Смета из базы данных", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msg.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_empty)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked is None or clicked == btn_cancel:
+            return
+
+        rows = []
+        works_count = 0
+        if clicked == btn_from_db:
+            if self.db_mgr is None:
+                QMessageBox.warning(self, "Ошибка", "Нет соединения с базой данных.")
+                return
+            works_df = self.db_mgr.get_works()
+            if works_df is None or works_df.empty:
+                QMessageBox.warning(self, "Ошибка", "В справочнике нет работ.")
+                return
+            for work_name in works_df['name'].astype(str).str.strip():
+                if not work_name:
+                    continue
+                block = build_work_block(work_name, 1.0, None, len(rows) + 1, self.db_mgr)
+                if block:
+                    rows.extend(block)
+                    works_count += 1
+
+        self._push_undo_state()
+        self.smeta_rows = rows
+        self.sections = []
+        self.smeta_title = "Смета"
+        self._smeta_local_edits = False
+        self.extra_overhead1 = self.extra_overhead2 = 0.0
+        self.extra_lifting1 = self.extra_lifting2 = 0.0
+        self.extra_trash1 = self.extra_trash2 = 0.0
+        self.extra_betonopump1 = self.extra_betonopump2 = 0.0
+        self.title_edit.setText(self.smeta_title)
+        self.extra_table.blockSignals(True)
+        try:
+            self._update_extra_table()
+        finally:
+            self.extra_table.blockSignals(False)
+        self._update_table_from_rows()
+        self._save_draft("row_add_delete")
+        if clicked == btn_from_db:
+            self._status.showMessage(f"Создана смета из базы данных (работ: {works_count})")
+        else:
+            self._status.showMessage("Создана пустая смета")
+
     def _show_exit_dialog(self):
         """Показывает диалог выхода с выбором действия."""
         msg = QMessageBox(self)
@@ -3429,7 +3726,7 @@ class SmetaMainWindow(QMainWindow):
                 trash1=self.extra_trash1, trash2=self.extra_trash2,
                 betonopump1=self.extra_betonopump1, betonopump2=self.extra_betonopump2,
             )
-            self.statusBar().showMessage(f"Экспорт: {path}")
+            self._status.showMessage(f"Экспорт: {path}")
             return True
         except Exception as e:
             QMessageBox.critical(self, "Ошибка экспорта", str(e))

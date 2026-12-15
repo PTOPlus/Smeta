@@ -2,8 +2,6 @@
 """Тесты чистых функций ядра расчётов (smeta_core.py)."""
 import math
 
-import pytest
-
 import smeta_core as core
 
 

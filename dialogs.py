@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QComboBox, QMessageBox, QFileDialog, QFormLayout, QHeaderView,
     QDoubleSpinBox, QAbstractItemView, QTableWidget, QTableWidgetItem,
-    QGroupBox, QCheckBox, QSpinBox,
+    QGroupBox, QCheckBox, QSpinBox, QRadioButton,
 )
 
 from constants import (
@@ -395,18 +395,26 @@ class SettingsDialog(QDialog):
 class SectionDialog(QDialog):
     """Диалог для управления разделами сметы."""
 
-    def __init__(self, sections, parent=None):
+    def __init__(self, sections, parent=None, anchor_row=None, anchor_text=None):
         """Строит диалог со списком разделов и полем добавления нового.
 
         Args:
             sections (list[str]): Текущий список названий разделов сметы.
                 Копируется, исходный список диалогом не изменяется.
-            parent: Родительское виджет (окно приложения) или None.
+            parent: Родительский виджет (окно приложения) или None.
+            anchor_row (int | None): Номер строки сметы, относительно
+                которой будет вставлен новый раздел. ``None`` — строка
+                не выбрана, новый раздел добавляется в начало сметы.
+            anchor_text (str): Название строки- якоря (для подсказки
+                в диалоге).
         """
         super().__init__(parent)
         self.setWindowTitle("Разделы сметы")
         self.setMinimumSize(400, 300)
         self.sections = list(sections)
+        self._initial_sections = list(sections)
+        self._anchor_row = anchor_row
+        self._anchor_text = anchor_text or ""
 
         layout = QVBoxLayout()
 
@@ -419,6 +427,28 @@ class SectionDialog(QDialog):
         btn_add.clicked.connect(self._add_section)
         form.addRow("", btn_add)
         layout.addLayout(form)
+
+        # Положение нового раздела относительно выбранной строки сметы
+        pos_group = QGroupBox("Положение нового раздела")
+        pos_layout = QVBoxLayout()
+        if self._anchor_row is not None:
+            hint = f"Выбранная строка {self._anchor_row + 1}"
+            if self._anchor_text:
+                hint += f": {self._anchor_text[:60]}"
+            pos_layout.addWidget(QLabel(hint))
+            self.radio_above = QRadioButton("Выше выбранной строки")
+            self.radio_below = QRadioButton("Ниже выбранной строки")
+            self.radio_above.setChecked(True)
+            pos_layout.addWidget(self.radio_above)
+            pos_layout.addWidget(self.radio_below)
+        else:
+            self.radio_above = None
+            self.radio_below = None
+            hint = QLabel("Строка в смете не выбрана — новый раздел будет добавлен в начало сметы.")
+            hint.setWordWrap(True)
+            pos_layout.addWidget(hint)
+        pos_group.setLayout(pos_layout)
+        layout.addWidget(pos_group)
 
         self.list_widget = QTableWidget()
         self.list_widget.setColumnCount(2)
@@ -480,3 +510,31 @@ class SectionDialog(QDialog):
             list[str]: Названия разделов в порядке их следования в смете.
         """
         return self.sections
+
+    def get_added_sections(self):
+        """Возвращает разделы, добавленные в этом диалоге.
+
+        Returns:
+            list[str]: Названия новых разделов в порядке добавления.
+        """
+        return [s for s in self.sections if s not in self._initial_sections]
+
+    def get_removed_sections(self):
+        """Возвращает разделы, удалённые в этом диалоге.
+
+        Returns:
+            list[str]: Названия удалённых разделов в исходном порядке.
+        """
+        return [s for s in self._initial_sections if s not in self.sections]
+
+    def get_insert_position(self):
+        """Возвращает выбранное положение нового раздела.
+
+        Returns:
+            str: ``"above"`` — выше выбранной строки, ``"below"`` — ниже.
+                Если строка не выбрана, возвращается ``"above"`` (раздел
+                добавляется в начало сметы).
+        """
+        if self.radio_below is not None and self.radio_below.isChecked():
+            return "below"
+        return "above"
