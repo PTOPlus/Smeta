@@ -28,6 +28,9 @@ KIND_MACHINE = "машины и механизмы"
 
 # Единицы измерения, которые не попадают в справочник
 SKIP_UNITS = ("1т груза", "чел.-ч")
+# Нормализованные ключи (без пробелов) для сравнения: в файлах встречаются
+# и «1т груза», и «1 т груза».
+_SKIP_UNITS_NORM = {u.replace(" ", "").replace("\xa0", ""): u for u in SKIP_UNITS}
 
 # Позиции колонок в сплит-форме (используются, если шапку не удалось разобрать)
 DEFAULT_POSITIONS = {
@@ -65,7 +68,8 @@ def _num(value):
             return None
         return float(value)
     s = str(value).strip().replace("\xa0", "").replace(" ", "").replace(",", ".")
-    if not s or s in ("-", "—", "nan", "none"):
+    # Регистр не важен: Calamine/openpyxl отдают и "NaN", и "nan", и "None".
+    if not s or s.lower() in ("-", "—", "nan", "none"):
         return None
     try:
         return float(s)
@@ -252,8 +256,11 @@ def read_split_form(path: str, progress=None):
         if not code or not name or (code.isdigit() and name.isdigit()):
             continue
 
-        if unit in SKIP_UNITS:
-            if unit == "1т груза":
+        # Единицу сравниваем без пробелов: в файлах встречаются и «1т груза»,
+        # и «1 т груза» — обе версии тарифа на перевозку должны отбраковываться.
+        unit_cmp = unit.replace(" ", "").replace("\xa0", "")
+        if unit_cmp in _SKIP_UNITS_NORM:
+            if _SKIP_UNITS_NORM[unit_cmp] == "1т груза":
                 stats["transport"] += 1
             else:
                 stats["labor"] += 1

@@ -29,6 +29,7 @@ from smeta_core import (
     to_float, apply_price_koeff, is_section, is_work, is_total, is_material, clean_name,
     SECTION_PREFIX,
     CALC_HEADERS,
+    _meta_flag,
 )
 from split_form import export_split_prices_to_excel, KIND_MATERIAL, KIND_MACHINE
 from db_manager import DatabaseManager
@@ -987,8 +988,16 @@ class SmetaMainWindow(QMainWindow):
         except Exception:
             logger.exception("Ошибка сохранения черновика при переключении базы")
 
-        # Старый менеджер закрываем только если он реально создан: при
-        # неудачном _load_settings на старте self.db_mgr ещё None.
+        # Новый менеджер создаём ДО закрытия старого: если конструктор упадёт,
+        # self.db_mgr остаётся рабочим соединением с прежней базой (раньше
+        # старый менеджер уже был закрыт, и приложение ломалось при следующем
+        # обращении к БД).
+        try:
+            new_mgr = DatabaseManager(folder, name)
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось открыть базу данных:\n{e}")
+            return
+
         if self.db_mgr is not None:
             try:
                 self._db.flush()
@@ -998,15 +1007,6 @@ class SmetaMainWindow(QMainWindow):
                 self._db.close()
             except Exception:
                 logger.exception("Ошибка закрытия текущей БД при переключении")
-
-        # Новый менеджер создаём во временной переменной: если конструктор
-        # упадёт, self.db_mgr не должна остаться ссылкой на уже закрытое
-        # соединение предыдущей базы.
-        try:
-            new_mgr = DatabaseManager(folder, name)
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось открыть базу данных:\n{e}")
-            return
 
         self.db_mgr = new_mgr
         self.db_folder = folder
@@ -2422,13 +2422,23 @@ class SmetaMainWindow(QMainWindow):
         self._update_totals()
 
     def _update_totals(self):
-        """Обновляет строку итогов: суммы В1 и В2, экономию и её долю в %."""
+        """Обновляет строку итогов: суммы В1 и В2 с доп. расходами, экономию и её %.
+
+        Итоги считаются так же, как в экспортируемом Excel: к суммам узлов
+        («ИТОГО ПО УЗЛУ») прибавляются накладные, подъёмные механизмы, вывоз
+        мусора и бетононасос. В процентах показывается доля экономии В1
+        (ранее выводилась доля В2 от В1 — подпись «Экономия» вводила в заблуждение).
+        """
         t1, t2 = compute_grand_totals(self.smeta_rows)
-        savings = t1 - t2
-        ratio = (t2 / t1 * 100) if t1 > 0 else 0.0
+        t1 = round(t1 + self.extra_overhead1 + self.extra_lifting1 +
+                   self.extra_trash1 + self.extra_betonopump1, 2)
+        t2 = round(t2 + self.extra_overhead2 + self.extra_lifting2 +
+                   self.extra_trash2 + self.extra_betonopump2, 2)
+        savings = round(t1 - t2, 2)
+        savings_pct = (savings / t1 * 100.0) if t1 > 0 else 0.0
         self.lbl_total1.setText(f"Итого В1: {t1:,.2f} руб.")
         self.lbl_total2.setText(f"Итого В2: {t2:,.2f} руб.")
-        self.lbl_savings.setText(f"Экономия: {savings:,.2f} руб. ({ratio:.1f}%)")
+        self.lbl_savings.setText(f"Экономия: {savings:,.2f} руб. ({savings_pct:.1f}%)")
 
     # =======================================================================
     # Редактирование ячеек
@@ -2466,6 +2476,8 @@ class SmetaMainWindow(QMainWindow):
                         self.sections[idx] = new_name
                     row_data[1] = f"{SECTION_PREFIX}{new_name}"
                     self.smeta_rows[row] = tuple(row_data)
+                    # Синхронизируем список на случай, если раздела в нём не было.
+                    self._sync_sections_from_rows()
                     self._update_table_from_rows()
                     self._save_draft("cell_edit")
                 return
@@ -2606,6 +2618,22 @@ class SmetaMainWindow(QMainWindow):
         # После материала — нельзя (середина блока)
         return False
 
+    def _sync_sections_from_rows(self):
+        """Синхронизирует ``self.sections`` со строками сметы.
+
+        Список разделов в диалоге «Разделы» берётся из ``self.sections``,
+        поэтому любое вставка/удаление/переименование строки-раздела должно
+        обновлять его: иначе раздел, созданный через контекстное меню,
+        не попадал в список и не мог быть удалён.
+
+        Порядок элементов соответствует порядку строк в смете.
+        """
+        self.sections = [
+            clean_name(str(r[1]).strip())
+            for r in self.smeta_rows
+            if is_section(str(r[1]).strip())
+        ]
+
     def _create_section_above(self, row: int):
         """Создаёт новый раздел выше указанной строки."""
         name, ok = QInputDialog.getText(
@@ -2623,6 +2651,7 @@ class SmetaMainWindow(QMainWindow):
         section_row = ("", f"{SECTION_PREFIX}{name.strip()}", "", "", "", "", "", "", "", "", "")
         self.smeta_rows.insert(row, section_row)
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
+        self._sync_sections_from_rows()
         self._update_table_from_rows()
         self._save_draft("section_create")
         self._status.showMessage(f"Раздел создан выше строки {row + 1}")
@@ -2644,6 +2673,7 @@ class SmetaMainWindow(QMainWindow):
         section_row = ("", f"{SECTION_PREFIX}{name.strip()}", "", "", "", "", "", "", "", "", "")
         self.smeta_rows.insert(row + 1, section_row)
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
+        self._sync_sections_from_rows()
         self._update_table_from_rows()
         self._save_draft("section_create")
         self._status.showMessage(f"Раздел создан ниже строки {row + 1}")
@@ -2730,6 +2760,8 @@ class SmetaMainWindow(QMainWindow):
                 self.smeta_rows.pop(row)
 
         self.smeta_rows = rebuild_smeta(self.smeta_rows)
+        # Удаляем строки-разделы — значит, список разделов тоже обновляем.
+        self._sync_sections_from_rows()
         self._update_table_from_rows()
         self._save_draft("row_add_delete")
         self._status.showMessage(f"Удалено строк: {len(to_delete)}")
@@ -3105,15 +3137,23 @@ class SmetaMainWindow(QMainWindow):
         Синхронизирует отображение таблицы extra_table с текущими значениями
         всех статей доп. расходов (накладные, подъёмные, вывоз мусора, бетононасос).
         Вызывается при загрузке черновика, импорте из Excel и восстановлении состояния.
+
+        Сигналы таблицы блокируются: программная установка текста иначе
+        порождала cellChanged → _on_extra_table_changed → лишний push в
+        undo-стек и очистку redo-стека (Ctrl+Y переставал работать).
         """
-        _item(self.extra_table, 0, 1).setText(f"{self.extra_overhead1:.2f}")
-        _item(self.extra_table, 0, 2).setText(f"{self.extra_overhead2:.2f}")
-        _item(self.extra_table, 1, 1).setText(f"{self.extra_lifting1:.2f}")
-        _item(self.extra_table, 1, 2).setText(f"{self.extra_lifting2:.2f}")
-        _item(self.extra_table, 2, 1).setText(f"{self.extra_trash1:.2f}")
-        _item(self.extra_table, 2, 2).setText(f"{self.extra_trash2:.2f}")
-        _item(self.extra_table, 3, 1).setText(f"{self.extra_betonopump1:.2f}")
-        _item(self.extra_table, 3, 2).setText(f"{self.extra_betonopump2:.2f}")
+        self.extra_table.blockSignals(True)
+        try:
+            _item(self.extra_table, 0, 1).setText(f"{self.extra_overhead1:.2f}")
+            _item(self.extra_table, 0, 2).setText(f"{self.extra_overhead2:.2f}")
+            _item(self.extra_table, 1, 1).setText(f"{self.extra_lifting1:.2f}")
+            _item(self.extra_table, 1, 2).setText(f"{self.extra_lifting2:.2f}")
+            _item(self.extra_table, 2, 1).setText(f"{self.extra_trash1:.2f}")
+            _item(self.extra_table, 2, 2).setText(f"{self.extra_trash2:.2f}")
+            _item(self.extra_table, 3, 1).setText(f"{self.extra_betonopump1:.2f}")
+            _item(self.extra_table, 3, 2).setText(f"{self.extra_betonopump2:.2f}")
+        finally:
+            self.extra_table.blockSignals(False)
 
     def _on_extra_table_changed(self, row, col):
         """Слот, вызываемый при изменении ячейки таблицы дополнительных расходов.
@@ -3712,7 +3752,7 @@ class SmetaMainWindow(QMainWindow):
                         meta_rows.append([work_name, unit_w, "-", "-", "-", 0, wp1, "-", 0, wp2, 0])
                     else:
                         for m in mats:
-                            round_up = 1 if (len(m) > 11 and m[11]) else 0
+                            round_up = 1 if (len(m) > 11 and _meta_flag(m[11])) else 0
                             meta_rows.append([work_name, unit_w, clean_name(m[1]), str(m[2]).strip(),
                                               m[3], m[5], wp1, m[7], m[9], wp2, round_up])
                     i = j

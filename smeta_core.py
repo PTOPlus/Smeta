@@ -387,7 +387,9 @@ def rebuild_smeta(rows):
             # 100, а не оставаться на 20.
             norm1 = to_float(vals[3])
             norm2 = to_float(vals[7])
-            round_up = bool(len(vals) > 11 and vals[11])
+            # Флаг берётся через _meta_flag: строка "0" (например, из JSON-
+            # черновика или Excel) не должна превращаться в True.
+            round_up = _meta_flag(vals[11]) if len(vals) > 11 else False
 
             qty1 = norm1 * work_vol
             qty2 = norm2 * work_vol
@@ -981,7 +983,8 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
                 unit_m = str(mvals[2])
                 norm1 = to_float(mvals[3])
                 norm2 = to_float(mvals[7])
-                round_up = bool(len(mvals) > 11 and mvals[11])
+                # Строка "0" не должна включать округление (см. rebuild_smeta).
+                round_up = _meta_flag(mvals[11]) if len(mvals) > 11 else False
 
                 # Значения для кэша формул (см. комментарий выше). Объём и
                 # стоимость материала считаются так же, как в Excel-формуле.

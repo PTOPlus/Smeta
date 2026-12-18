@@ -377,19 +377,86 @@ class DatabaseManager:
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON")
 
-    def _try_delete_invalid_rows(self, table: str, where: str):
+    def _try_delete_invalid_rows(self, table: str, where: str, params=()):
         """Пытается удалить из БД строки с некорректным ключом (best-effort).
 
         Кэш уже очищен в памяти, поэтому ошибка удаления (например, FK-несоответствие)
         не должна прерывать загрузку — она лишь фиксируется в логе.
+
+        Args:
+            table (str): имя таблицы.
+            where (str): SQL-условие отбора удаляемых строк.
+            params (tuple): параметры для подстановки в ``where``.
         """
         try:
-            self.conn.execute(f"DELETE FROM {table} WHERE {where}")
+            self.conn.execute(f"DELETE FROM {table} WHERE {where}", tuple(params))
             self.conn.commit()
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             logger.exception(
                 "Не удалось удалить повреждённые строки из %s (where: %s)",
                 table, where)
+
+    def _delete_rows_by_key(self, table: str, column: str, values):
+        """Удаляет строки, у которых ключевая колонка равна одному из значений.
+
+        В отличие от условия вида ``WHERE id`` (любое ненулевое значение истинно
+        и удаляет ВСЮ таблицу) здесь перечисляются конкретные повреждённые
+        значения. NULL обрабатывается отдельным предикатом ``IS NULL``, потому
+        что ``IN (NULL)`` в SQL никогда не срабатывает.
+
+        Args:
+            table (str): имя таблицы.
+            column (str): имя ключевой колонки (``id``, ``work_id``, ...).
+            values (iterable): повреждённые значения ключа.
+        """
+        values = list(values)
+        if not values:
+            return
+        real = []
+        has_null = False
+        for v in values:
+            try:
+                if v is None or pd.isna(v):
+                    has_null = True
+                    continue
+            except (TypeError, ValueError):
+                pass
+            # numpy-скаляры sqlite3 не принимает как параметры — приводим к Python.
+            item = getattr(v, "item", None)
+            if callable(item):
+                try:
+                    v = item()
+                except (ValueError, AttributeError):
+                    pass
+            real.append(v)
+        if has_null:
+            self._try_delete_invalid_rows(table, f"{column} IS NULL")
+        if not real:
+            return
+        placeholders = ",".join("?" * len(real))
+        self._try_delete_invalid_rows(table, f"{column} IN ({placeholders})", real)
+
+    def _delete_invalid_links(self, pairs):
+        """Удаляет повреждённые связи по конкретным парам (work_id, material_id).
+
+        Args:
+            pairs (list[tuple]): пары ключей, одну или обе части которых
+                нельзя привести к числу (в т.ч. None).
+        """
+        for work_id, material_id in pairs:
+            conds, params = [], []
+            if work_id is None or pd.isna(work_id):
+                conds.append("work_id IS NULL")
+            else:
+                conds.append("work_id = ?")
+                params.append(work_id)
+            if material_id is None or pd.isna(material_id):
+                conds.append("material_id IS NULL")
+            else:
+                conds.append("material_id = ?")
+                params.append(material_id)
+            self._try_delete_invalid_rows(
+                'work_materials', " AND ".join(conds), params)
 
     def _normalize_id_cache(self, table: str):
         """Приводит колонку ``id`` кэша к целому и убирает строки без id.
@@ -413,8 +480,11 @@ class DatabaseManager:
             logger.warning(
                 "Таблица %s: отброшено строк без корректного id — %d",
                 table, int(bad.sum()))
+            bad_values = cache.loc[bad, 'id'].tolist()
             cache = cache[~bad].copy()
-            self._try_delete_invalid_rows(table, 'id')
+            # Удаляем ТОЛЬКО повреждённые строки: условие `WHERE id` в SQL
+            # истинно для любого ненулевого id и стирало всю таблицу.
+            self._delete_rows_by_key(table, 'id', bad_values)
         if not cache.empty:
             cache['id'] = pd.to_numeric(cache['id'], errors='coerce').astype('int64')
         setattr(self, attr, cache)
@@ -431,9 +501,10 @@ class DatabaseManager:
             logger.warning(
                 "work_materials: отброшено связей без корректного ключа — %d",
                 int(bad.sum()))
+            bad_pairs = list(zip(cache.loc[bad, 'work_id'].tolist(),
+                                 cache.loc[bad, 'material_id'].tolist()))
             cache = cache[~bad].copy()
-            self._try_delete_invalid_rows(
-                'work_materials', 'work_id IS NULL OR material_id IS NULL')
+            self._delete_invalid_links(bad_pairs)
         if not cache.empty:
             cache['work_id'] = pd.to_numeric(cache['work_id'], errors='coerce').astype('int64')
             cache['material_id'] = pd.to_numeric(cache['material_id'], errors='coerce').astype('int64')
@@ -1090,45 +1161,52 @@ class DatabaseManager:
         """
         return self.works_cache.copy()
 
+    @staticmethod
+    def _norm_name(name) -> str:
+        """Нормализует имя для поиска/сравнения: trim + регистронезависимо."""
+        return str(name).strip().casefold()
+
     def get_work_by_name(self, name: str) -> Optional[pd.Series]:
-        """Находит работу в кэше по точному совпадению имени.
-        
+        """Находит работу в кэше по совпадению имени (без учёта регистра).
+
         Использует индекс «имя → позиция», который строится один раз и
         сбрасывается при изменении кэша работ. Это избавляет от полного
         скана DataFrame на каждый вызов (``build_work_block`` вызывает метод
         для каждой работы при пересборке сметы).
-        
+
         Args:
             name (str): название работы для поиска.
-            
+
         Returns:
             pd.Series или None: строка работы, если найдена, иначе None.
         """
         if self._works_index is None:
             self._works_index = self._build_name_index(self.works_cache)
-        pos = self._works_index.get(str(name).strip())
+        pos = self._works_index.get(self._norm_name(name))
         return self.works_cache.iloc[pos] if pos is not None else None
 
     @staticmethod
     def _build_name_index(df: pd.DataFrame) -> dict:
         """Строит словарь «нормализованное имя → позиция (iloc)».
 
-        При дубликатах имён сохраняется первая позиция — это повторяет
-        прежнее поведение ``result.iloc[0]``.
+        Ключ — ``str(name).strip().casefold()``: «Кровля» и «кровля »
+        считаются одной работой. При дубликатах имён сохраняется первая
+        позиция — это повторяет прежнее поведение ``result.iloc[0]``.
 
         Args:
             df (pd.DataFrame): таблица с колонкой 'name'.
 
         Returns:
-            dict: отображение имени (str.strip) на позицию строки.
+            dict: отображение нормализованного имени на позицию строки.
         """
         if df is None or df.empty:
             return {}
-        names = df['name'].astype(str).str.strip().tolist()
+        names = df['name'].astype(str).tolist()
         index = {}
         for pos, n in enumerate(names):
-            if n not in index:
-                index[n] = pos
+            key = DatabaseManager._norm_name(n)
+            if key not in index:
+                index[key] = pos
         return index
 
     def add_work(self, name: str, unit: str, price_1: float, price_2: float) -> int:
@@ -1145,8 +1223,13 @@ class DatabaseManager:
             price_2 (float): цена варианта 2.
 
         Returns:
-            int: id вновь созданной работы.
+            int: id созданной работы (или существующей с тем же именем).
         """
+        existing = self.get_work_by_name(name)
+        if existing is not None:
+            logger.warning("Работа «%s» уже существует (id=%s) — повторно не добавляется",
+                           name, existing['id'])
+            return int(existing['id'])
         row = {'name': name, 'unit': unit, 'price_1': price_1, 'price_2': price_2}
         new_id = self._execute_with_retry(self._insert_row_get_id, 'works', row)
         self.works_cache = self._append_row(
@@ -1219,7 +1302,7 @@ class DatabaseManager:
         """
         if self._materials_index is None:
             self._materials_index = self._build_name_index(self.materials_cache)
-        pos = self._materials_index.get(str(name).strip())
+        pos = self._materials_index.get(self._norm_name(name))
         return self.materials_cache.iloc[pos] if pos is not None else None
 
     def add_material(self, name: str, unit: str, price_1: float, price_2: float) -> int:
@@ -1236,8 +1319,13 @@ class DatabaseManager:
             price_2 (float): цена варианта 2.
 
         Returns:
-            int: id вновь созданного материала.
+            int: id созданного материала (или существующего с тем же именем).
         """
+        existing = self.get_material_by_name(name)
+        if existing is not None:
+            logger.warning("Материал «%s» уже существует (id=%s) — повторно не добавляется",
+                           name, existing['id'])
+            return int(existing['id'])
         row = {'name': name, 'unit': unit, 'price_1': price_1, 'price_2': price_2}
         new_id = self._execute_with_retry(self._insert_row_get_id, 'materials', row)
         self.materials_cache = self._append_row(
@@ -1313,10 +1401,11 @@ class DatabaseManager:
         existing = {}
         if not df.empty:
             ids = df['id'].tolist()
-            names = df['name'].astype(str).str.strip().tolist()
+            names = df['name'].astype(str).tolist()
             for pos, n in enumerate(names):
-                if n not in existing:
-                    existing[n] = int(ids[pos])
+                key = self._norm_name(n)
+                if key not in existing:
+                    existing[key] = int(ids[pos])
 
         added = 0
         updated = 0
@@ -1377,7 +1466,14 @@ class DatabaseManager:
 
         materials = []
         for _, link in links.iterrows():
-            mat = self.materials_cache[self.materials_cache['id'] == link['material_id']].iloc[0]
+            matched = self.materials_cache[self.materials_cache['id'] == link['material_id']]
+            if matched.empty:
+                # Висячая связь (материал удалён или повреждён) — пропускаем,
+                # иначе .iloc[0] роняет весь JOIN с IndexError.
+                logger.warning("Связь ссылается на отсутствующий материал id=%s",
+                               link['material_id'])
+                continue
+            mat = matched.iloc[0]
             materials.append({
                 'name': mat['name'], 'unit': mat['unit'],
                 'price_1': mat['price_1'], 'price_2': mat['price_2'],
@@ -1544,6 +1640,14 @@ class DatabaseManager:
         """
         if self.split_prices_cache is None:
             self.split_prices_cache = pd.DataFrame(columns=SPLIT_PRICES_COLS)
+
+        # Пустой список (битый или пустой файл сплит-формы) не должен стирать
+        # справочник: очистка выполняется явно через clear_split_prices().
+        if not records:
+            logger.warning(
+                "update_split_prices_incremental: пустой список записей — "
+                "справочник цен оставлен без изменений")
+            return {'added': 0, 'updated': 0, 'removed': 0}
 
         # --- Нормализуем существующий кэш ---
         existing = self.split_prices_cache.copy()
@@ -1733,9 +1837,15 @@ class DatabaseManager:
             conditions.append("kind = ?")
             params.append(kind)
         if q:
-            like = f"%{q}%"
+            # Экранируем спецсимволы LIKE (% и _): иначе поиск «100%» или
+            # «марка_1» вёл бы себя как шаблон, а не как подстрока.
+            escaped = (q.replace("\\", "\\\\")
+                        .replace("%", "\\%")
+                        .replace("_", "\\_"))
+            like = f"%{escaped}%"
             conditions.append(
-                "(lower(name) LIKE ? OR lower(code) LIKE ? OR lower(group_name) LIKE ?)")
+                "(lower(name) LIKE ? ESCAPE '\\' OR lower(code) LIKE ? ESCAPE '\\' "
+                "OR lower(group_name) LIKE ? ESCAPE '\\')")
             params += [like, like, like]
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
@@ -1770,9 +1880,11 @@ class DatabaseManager:
         if kind:
             df = df[df['kind'].astype(str) == kind]
         if q:
-            mask = (df['name'].astype(str).str.lower().str.contains(q, na=False)
-                    | df['code'].astype(str).str.lower().str.contains(q, na=False)
-                    | df['group_name'].astype(str).str.lower().str.contains(q, na=False))
+            # regex=False: запрос — обычная подстрока. Раньше «[» или «(»
+            # роняли поиск с ошибкой «unterminated character set».
+            mask = (df['name'].astype(str).str.lower().str.contains(q, na=False, regex=False)
+                    | df['code'].astype(str).str.lower().str.contains(q, na=False, regex=False)
+                    | df['group_name'].astype(str).str.lower().str.contains(q, na=False, regex=False))
             df = df[mask]
         return df
 
@@ -1809,7 +1921,15 @@ class DatabaseManager:
                 })
             else:
                 for _, link in links.iterrows():
-                    mat = self.materials_cache[self.materials_cache['id'] == link['material_id']].iloc[0]
+                    matched = self.materials_cache[
+                        self.materials_cache['id'] == link['material_id']]
+                    if matched.empty:
+                        # Висячая связь — пропускаем, чтобы не ронять выгрузку.
+                        logger.warning(
+                            "Связь ссылается на отсутствующий материал id=%s",
+                            link['material_id'])
+                        continue
+                    mat = matched.iloc[0]
                     result.append({
                         'Работа': work['name'], 'Ед_изм_раб': work['unit'],
                         'Материал': mat['name'], 'Ед_изм': mat['unit'],
@@ -1878,7 +1998,8 @@ class DatabaseManager:
         Returns:
             pd.DataFrame: строки, содержащие запрос в названии.
         """
-        mask = self.works_cache['name'].str.lower().str.contains(query.lower(), na=False)
+        mask = self.works_cache['name'].str.lower().str.contains(
+            query.lower(), na=False, regex=False)
         return self.works_cache[mask]
 
     def search_materials(self, query: str) -> pd.DataFrame:
@@ -1890,7 +2011,8 @@ class DatabaseManager:
         Returns:
             pd.DataFrame: строки, содержащие запрос в названии.
         """
-        mask = self.materials_cache['name'].str.lower().str.contains(query.lower(), na=False)
+        mask = self.materials_cache['name'].str.lower().str.contains(
+            query.lower(), na=False, regex=False)
         return self.materials_cache[mask]
 
     def get_works_by_material(self, material_name: str) -> pd.DataFrame:

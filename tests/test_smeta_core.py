@@ -213,3 +213,41 @@ class TestComputeGrandTotals:
 
     def test_empty(self):
         assert core.compute_grand_totals([]) == (0, 0)
+
+
+class TestRoundUpFlag:
+    """Флаг округления объёма: строка "0" не должна включать ROUNDUP."""
+
+    def test_string_zero_disables_round_up(self):
+        rows = [
+            _make_work_row("Кровля", 3),
+            _make_material_row("Мат", 1.5, 10, 1.5, 10, 0, 0, 0, 0, round_up="0"),
+        ]
+        out = core.rebuild_smeta(rows)
+        mat = [r for r in out if core.is_material(str(r[1]))][0]
+        # 1.5 * 3 = 4.5 — без округления вверх
+        assert mat[4] == 4.5
+        assert mat[8] == 4.5
+
+    def test_string_one_enables_round_up(self):
+        rows = [
+            _make_work_row("Кровля", 3),
+            _make_material_row("Мат", 1.5, 10, 1.5, 10, 0, 0, 0, 0, round_up="1"),
+        ]
+        out = core.rebuild_smeta(rows)
+        mat = [r for r in out if core.is_material(str(r[1]))][0]
+        assert mat[4] == math.ceil(1.5 * 3) == 5
+
+    def test_export_without_roundup_for_string_zero(self, tmp_path):
+        # Экспорт не должен писать формулу ROUNDUP для строкового "0".
+        import openpyxl
+        rows = core.rebuild_smeta([
+            _make_work_row("Кровля", 3),
+            _make_material_row("Мат", 1.5, 10, 1.5, 10, 0, 0, 0, 0, round_up="0"),
+        ])
+        path = str(tmp_path / "no_roundup.xlsx")
+        core.export_smeta_to_excel(rows, path, title="Тест")
+        wb = openpyxl.load_workbook(path)
+        formulas = [str(c.value) for row in wb["Смета"].iter_rows() for c in row
+                    if isinstance(c.value, str) and c.value.startswith("=")]
+        assert not any("ROUNDUP" in f for f in formulas)

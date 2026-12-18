@@ -323,3 +323,95 @@ class TestConcurrency:
             assert os.path.exists(foreign)
         finally:
             manager.close()
+
+
+class TestCorruptedData:
+    """Повреждённые данные не должны приводить к потере справочника или падению."""
+
+    def test_invalid_id_does_not_wipe_works_table(self, tmp_path):
+        # Регрессия: `DELETE FROM works WHERE id` (любое ненулевое id истинно)
+        # стирал ВСЮ таблицу при одной повреждённой строке в кэше.
+        manager = DatabaseManager(str(tmp_path), "bad_id")
+        try:
+            manager.add_work("Валидная A", "м2", 10.0, 9.0)
+            manager.add_work("Валидная B", "м2", 20.0, 18.0)
+            manager.flush()
+            # Подменяем id одной строки кэша на нечисловой (имитация повреждения).
+            manager.works_cache = manager.works_cache.copy()
+            manager.works_cache["id"] = manager.works_cache["id"].astype(object)
+            manager.works_cache.iloc[0, manager.works_cache.columns.get_loc("id")] = "abc"
+            manager._normalize_id_cache("works")
+            # В кэше осталась одна валидная строка.
+            assert len(manager.works_cache) == 1
+            manager.reload()
+            names = set(manager.get_works()["name"].astype(str))
+            # Валидные работы в БД уцелели.
+            assert "Валидная B" in names
+        finally:
+            manager.close()
+
+    def test_dangling_link_get_work_with_materials_no_crash(self, db):
+        wid = db.add_work("Кровля", "м2", 100.0, 90.0)
+        mid = db.add_material("Мат", "шт", 10.0, 9.0)
+        db.add_work_material_link(wid, mid, 2.0, 1.5)
+        # Добавляем в кэш связь на несуществующий материал.
+        import pandas as pd
+        dangling = pd.DataFrame([{
+            "work_id": wid, "material_id": 99999,
+            "consumption_1": 1.0, "consumption_2": 1.0, "round_up": 0,
+        }])
+        db.work_materials_cache = pd.concat(
+            [db.work_materials_cache, dangling], ignore_index=True)
+
+        data = db.get_work_with_materials("Кровля")
+        assert data is not None
+        # Валидная связь на месте, висячая пропущена без IndexError.
+        assert [m["name"] for m in data["materials"]] == ["Мат"]
+
+    def test_dangling_link_get_legacy_dataframe_no_crash(self, db):
+        wid = db.add_work("Кровля", "м2", 100.0, 90.0)
+        mid = db.add_material("Мат", "шт", 10.0, 9.0)
+        db.add_work_material_link(wid, mid, 2.0, 1.5)
+        import pandas as pd
+        dangling = pd.DataFrame([{
+            "work_id": wid, "material_id": 99999,
+            "consumption_1": 1.0, "consumption_2": 1.0, "round_up": 0,
+        }])
+        db.work_materials_cache = pd.concat(
+            [db.work_materials_cache, dangling], ignore_index=True)
+
+        df = db.get_legacy_dataframe()
+        assert list(df["Материал"]) == ["Мат"]
+
+    def test_invalid_link_keys_are_dropped_not_all(self, db):
+        # Повреждённая связь (нечисловой ключ) не должна удалять валидные.
+        wid = db.add_work("Кровля", "м2", 100.0, 90.0)
+        mid = db.add_material("Мат", "шт", 10.0, 9.0)
+        db.add_work_material_link(wid, mid, 2.0, 1.5)
+        db.flush()
+        import pandas as pd
+        db.work_materials_cache = pd.concat([
+            db.work_materials_cache,
+            pd.DataFrame([{"work_id": "abc", "material_id": mid,
+                           "consumption_1": 1.0, "consumption_2": 1.0,
+                           "round_up": 0}]),
+        ], ignore_index=True)
+        db._normalize_link_keys()
+        assert len(db.work_materials_cache) == 1
+        db.reload()
+        assert len(db.work_materials_cache) == 1
+
+
+class TestSplitPricesSafety:
+    def test_empty_incremental_does_not_clear_catalog(self, db):
+        # Пустой файл/битый список не должен стирать справочник цен.
+        rec = {
+            "code": "A", "name": "Товар", "unit": "шт",
+            "price_no_vat": 10.0, "price_vat": 12.2,
+            "kind": "материал", "group_code": "1", "group_name": "Г",
+        }
+        db.update_split_prices_incremental([rec])
+        assert db.count_split_prices() == 1
+        stats = db.update_split_prices_incremental([])
+        assert stats == {"added": 0, "updated": 0, "removed": 0}
+        assert db.count_split_prices() == 1
