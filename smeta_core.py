@@ -345,6 +345,9 @@ def rebuild_smeta(rows):
 
         if is_section(name):
             flush_node()
+            # Сброс объёма: материал, оказавшийся после раздела без работы,
+            # не должен наследовать объём последней работы предыдущего раздела.
+            work_vol = 1.0
             out.append(tuple(vals))
             continue
 
@@ -563,15 +566,8 @@ def parse_exported_sheet(sheet_values):
         col0 = row[0] if len(row) > 0 else None
         col1 = row[1] if len(row) > 1 else None
         
-        def safe_str(val):
-            if val is None:
-                return ""
-            if isinstance(val, float) and math.isnan(val):
-                return ""
-            return str(val).strip()
-        
-        str0 = safe_str(col0)
-        str1 = safe_str(col1)
+        str0 = _safe_str(col0)
+        str1 = _safe_str(col1)
         
         if "№ п/п" in str0:
             continue
@@ -609,7 +605,15 @@ def parse_exported_sheet(sheet_values):
         if name == "Смета" or "на выполнение" in name:
             continue
 
-        if "Накладные" in name or "транспортные" in name:
+        is_numbered = False
+        if str0 and str0.replace('.', '').isdigit():
+            is_numbered = True
+
+        # Эвристики доп. расходов применяем ТОЛЬКО к сводным строкам без
+        # номера: обычная работа «Накладные расходы на доставку» (с номером
+        # в col A) должна оставаться работой, а не перехватываться как
+        # накладные расходы.
+        if not is_numbered and ("Накладные" in name or "транспортные" in name):
             try:
                 val1 = to_float(row[6]) if len(row) > 6 else 0.0
                 val2 = to_float(row[10]) if len(row) > 10 else 0.0
@@ -618,7 +622,7 @@ def parse_exported_sheet(sheet_values):
                 pass
             continue
         
-        if "Подъёмные" in name or "Подъемные" in name or "грузопод" in name.lower():
+        if not is_numbered and ("Подъёмные" in name or "Подъемные" in name or "грузопод" in name.lower()):
             try:
                 val1 = to_float(row[6]) if len(row) > 6 else 0.0
                 val2 = to_float(row[10]) if len(row) > 10 else 0.0
@@ -627,7 +631,7 @@ def parse_exported_sheet(sheet_values):
                 pass
             continue
             
-        if "вывоз" in name.lower() and "мусор" in name.lower():
+        if not is_numbered and "вывоз" in name.lower() and "мусор" in name.lower():
             try:
                 val1 = to_float(row[6]) if len(row) > 6 else 0.0
                 val2 = to_float(row[10]) if len(row) > 10 else 0.0
@@ -636,7 +640,7 @@ def parse_exported_sheet(sheet_values):
                 pass
             continue
 
-        if "бетононасос" in name.lower():
+        if not is_numbered and "бетононасос" in name.lower():
             try:
                 val1 = to_float(row[6]) if len(row) > 6 else 0.0
                 val2 = to_float(row[10]) if len(row) > 10 else 0.0
@@ -644,10 +648,6 @@ def parse_exported_sheet(sheet_values):
             except (ValueError, TypeError, IndexError):
                 pass
             continue
-
-        is_numbered = False
-        if str0 and str0.replace('.', '').isdigit():
-            is_numbered = True
 
         if is_numbered:
             try:
@@ -658,7 +658,7 @@ def parse_exported_sheet(sheet_values):
         elif not str0:
             # Строка без номера в col A: если нет данных в col C (ед. изм.),
             # это раздел (например, после редактирования файла в Excel).
-            col2 = safe_str(row[2]) if len(row) > 2 else ""
+            col2 = _safe_str(row[2]) if len(row) > 2 else ""
             if not col2:
                 sequence.append(('section', name))
 

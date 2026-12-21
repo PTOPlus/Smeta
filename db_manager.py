@@ -662,11 +662,18 @@ class DatabaseManager:
             self._create_empty_db()
             return
 
-        required_cols = ['Работа', 'Ед_изм_раб', 'Цена_раб_1', 'Цена_раб_2']
+        required_cols = ['Работа', 'Ед_изм_раб']
         if not all(col in df.columns for col in required_cols):
             logger.warning("Неверный формат Excel, создаём пустую БД: %s", self.legacy_path)
             self._create_empty_db()
             return
+        # Колонки цен могли отсутствовать (старый 7-колоночный формат) —
+        # отсутствующие принимаются как 0 вместо отказа от миграции.
+        for col in ('Цена_раб_1', 'Цена_раб_2', 'Расход_1', 'Расход_2',
+                    'Цена_мат_1', 'Цена_мат_2', 'Материал', 'Ед_изм'):
+            if col not in df.columns:
+                logger.warning("Колонка %s отсутствует в legacy-файле — подставится 0/'-'", col)
+                df[col] = 0.0 if col.startswith(('Цена', 'Расход')) else '-'
 
         works_list = []
         materials_list = []
@@ -1417,8 +1424,9 @@ class DatabaseManager:
             unit = str(it.get('unit', '')).strip()
             p1 = float(it.get('price_1', 0.0) or 0.0)
             p2 = float(it.get('price_2', 0.0) or 0.0)
-            if name in existing:
-                mid = existing[name]
+            key = self._norm_name(name)
+            if key in existing:
+                mid = existing[key]
                 mask = df['id'] == mid
                 df.loc[mask, 'unit'] = unit
                 df.loc[mask, 'price_1'] = p1
@@ -1434,7 +1442,7 @@ class DatabaseManager:
                     self._insert_row_get_id, 'materials', row)
                 df = self._append_row(df, [new_id, name, unit, p1, p2])
                 self.materials_cache = df
-                existing[name] = new_id
+                existing[key] = new_id
                 added += 1
 
         self.materials_dirty = True
@@ -2041,10 +2049,16 @@ class DatabaseManager:
         """Закрывает соединение с SQLite и сохраняет изменения.
 
         Вызывает flush() для сохранения всех изменённых данных перед закрытием.
-        Повторный вызов безопасен (соединение закрывается один раз).
+        Повторный вызов безопасен (соединение закрывается один раз). При первом
+        закрытии снимает регистрацию ``atexit``, чтобы закрытые экземпляры не
+        накапливались в реестре при переключении баз.
         """
         if getattr(self, "_closed", False):
             return
+        try:
+            atexit.unregister(self._close_at_exit)
+        except Exception:
+            pass
         try:
             self.flush()
         except Exception:

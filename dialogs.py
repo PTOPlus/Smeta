@@ -142,7 +142,7 @@ class NewDatabaseDialog(QDialog):
         # Описание
         desc = QLabel(
             "Создаёт новую пустую базу данных SQLite в указанной папке.\n"
-            "Все существующие данные в этой папке будут сохранены в резервную копию."
+            "Существующие файлы базы в этой папке не изменяются."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: #666; font-size: 10pt;")

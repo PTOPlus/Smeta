@@ -112,6 +112,45 @@ def _item(table, row: int, col: int):
     return item
 
 
+def _parse_number_or_none(text):
+    """Возвращает float, если текст корректно парсится как число, иначе None.
+
+    Пустая строка тоже считается некорректной (``None``): очистка ячейки
+    цены/нормы не должна молча превращаться в ноль.
+
+    Args:
+        text: текст из ячейки таблицы (str, число или None).
+
+    Returns:
+        float или None: число, если оно распознано, иначе None.
+    """
+    s = str(text if text is not None else "").strip()
+    if not s:
+        return None
+    s = s.replace(",", ".").replace("\xa0", "").replace(" ", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _restore_item_text(table, row: int, col: int, text: str):
+    """Восстанавливает текст ячейки без порождения сигнала cellChanged.
+
+    Args:
+        table: таблица (QTableWidget).
+        row (int): номер строки.
+        col (int): номер столбца.
+        text (str): прежний текст ячейки.
+    """
+    item = table.item(row, col)
+    if item is None:
+        return
+    table.blockSignals(True)
+    item.setText(text)
+    table.blockSignals(False)
+
+
 def _get_base_dir() -> str:
     """Возвращает базовую директорию приложения (для settings.json и папок db/export).
 
@@ -1291,8 +1330,11 @@ class SmetaMainWindow(QMainWindow):
         # через data() и сортирует десятки секунд.
         self.split_table.setSortingEnabled(True)
         # Начальное состояние — без сортировки (порядок файла), иначе Qt
-        # ставит индикатор на первой колонке и подсвечивает её без причины
+        # ставит индикатор на первой колонке и подсвечивает её без причины.
+        # setSortingEnabled(True) может успеть вызвать sort(0) — поэтому
+        # дополнительно явно сбрасываем сортировку самой модели.
         self._split_hheader.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self._split_model.clear_sort()
         # Ширины колонок: значения по умолчанию, далее их перезапишет _load_column_widths
         for c, w in enumerate(SPLIT_DEFAULT_WIDTHS):
             self.split_table.setColumnWidth(c, w)
@@ -1583,9 +1625,11 @@ class SmetaMainWindow(QMainWindow):
     def _on_work_item_changed(self, item):
         """Сохраняет изменения ячейки таблицы работ в БД.
 
-        При правке цены В2, если цена В1 пустая или равна нулю, цена В1
-        автоматически подставляется как В2 * koeff_work (коэффициент для
-        работ из настроек) и обновляется в таблице.
+        Цена В1 и В2 проверяются на число: нечисловой или пустой ввод
+        отклоняется, прежнее значение восстанавливается. При правке цены В2,
+        если цена В1 пустая или равна нулю, цена В1 автоматически
+        подставляется как В2 * koeff_work (коэффициент для работ из настроек)
+        и обновляется в таблице. Явно введённый 0 в цену В1 сохраняется.
         """
         row = item.row()
         col = item.column()
@@ -1600,19 +1644,39 @@ class SmetaMainWindow(QMainWindow):
         try:
             if col == 1:
                 if val:
+                    old_name = str(df.iloc[row]['name']).strip()
                     self._db.update_work(wid, name=val)
+                    if val != old_name:
+                        self._status.showMessage(
+                            f"Работа переименована: {old_name} → {val}. "
+                            "В уже добавленных блоках сметы имя не изменилось")
             elif col == 2:
                 self._db.update_work(wid, unit=val)
             elif col == 3:
-                price2 = to_float(_item(self.works_table, row, 4).text())
-                price1 = apply_price_koeff(to_float(val), price2, self.koeff_work)
+                num = _parse_number_or_none(val)
+                if num is None:
+                    old = f"{float(df.iloc[row]['price_1']):.2f}"
+                    _restore_item_text(self.works_table, row, col, old)
+                    self._status.showMessage(
+                        "Цена В1 должна быть числом — значение восстановлено")
+                    return
+                # Явно введённый 0 сохраняем как 0: автоподстановка В1 от В2
+                # не должна переписывать намеренное значение пользователя.
+                price1 = num
                 self._db.update_work(wid, price_1=price1)
                 # Форматируем отображение
                 self.works_table.blockSignals(True)
                 _item(self.works_table, row, col).setText(f"{price1:.2f}")
                 self.works_table.blockSignals(False)
             elif col == 4:
-                price2 = to_float(val)
+                num = _parse_number_or_none(val)
+                if num is None:
+                    old = f"{float(df.iloc[row]['price_2']):.2f}"
+                    _restore_item_text(self.works_table, row, col, old)
+                    self._status.showMessage(
+                        "Цена В2 должна быть числом — значение восстановлено")
+                    return
+                price2 = num
                 price1 = to_float(_item(self.works_table, row, 3).text())
                 new_price1 = apply_price_koeff(price1, price2, self.koeff_work)
                 self._db.update_work(wid, price_2=price2)
@@ -1666,6 +1730,7 @@ class SmetaMainWindow(QMainWindow):
         if df.empty or row >= len(df):
             return
         wid = int(df.iloc[row]['id'])
+        old_name = str(df.iloc[row]['name']).strip()
         name = self.ref_work_name.text().strip()
         if not name:
             QMessageBox.warning(self, "Ошибка", "Введите название работы.")
@@ -1677,7 +1742,15 @@ class SmetaMainWindow(QMainWindow):
         self._refresh_works_table()
         self._refresh_works_combo()
         self._refresh_link_works_combo()
-        self._status.showMessage(f"Обновлена работа: {name}")
+        if name != old_name:
+            # Блоки сметы хранят имя работы как текст: переименование в
+            # справочнике их не обновляет — предупреждаем пользователя.
+            self._status.showMessage(
+                f"Работа переименована: {old_name} → {name}. "
+                "В уже добавленных блоках сметы имя не изменилось — "
+                "используйте «Пересчитать» или добавьте работу заново")
+        else:
+            self._status.showMessage(f"Обновлена работа: {name}")
 
     def _delete_work(self):
         """Удаляет выбранную в таблице работу вместе со всеми её связями.
@@ -1764,9 +1837,12 @@ class SmetaMainWindow(QMainWindow):
     def _on_material_item_changed(self, item):
         """Сохраняет изменения ячейки таблицы материалов в БД.
 
-        При правке цены В2, если цена В1 пустая или равна нулю, цена В1
-        автоматически подставляется как В2 * koeff_material (коэффициент для
-        материалов из настроек) и обновляется в таблице.
+        Цена В1 и В2 проверяются на число: нечисловой или пустой ввод
+        отклоняется, прежнее значение восстанавливается. При правке цены В2,
+        если цена В1 пустая или равна нулю, цена В1 автоматически
+        подставляется как В2 * koeff_material (коэффициент для материалов из
+        настроек) и обновляется в таблице. Явно введённый 0 в цену В1
+        сохраняется.
         """
         row = item.row()
         col = item.column()
@@ -1785,14 +1861,29 @@ class SmetaMainWindow(QMainWindow):
             elif col == 2:
                 self._db.update_material(mid, unit=val)
             elif col == 3:
-                price2 = to_float(_item(self.materials_table, row, 4).text())
-                price1 = apply_price_koeff(to_float(val), price2, self.koeff_material)
+                num = _parse_number_or_none(val)
+                if num is None:
+                    old = f"{float(df.iloc[row]['price_1']):.2f}"
+                    _restore_item_text(self.materials_table, row, col, old)
+                    self._status.showMessage(
+                        "Цена В1 должна быть числом — значение восстановлено")
+                    return
+                # Явно введённый 0 сохраняем как 0: автоподстановка В1 от В2
+                # не должна переписывать намеренное значение пользователя.
+                price1 = num
                 self._db.update_material(mid, price_1=price1)
                 self.materials_table.blockSignals(True)
                 _item(self.materials_table, row, col).setText(f"{price1:.2f}")
                 self.materials_table.blockSignals(False)
             elif col == 4:
-                price2 = to_float(val)
+                num = _parse_number_or_none(val)
+                if num is None:
+                    old = f"{float(df.iloc[row]['price_2']):.2f}"
+                    _restore_item_text(self.materials_table, row, col, old)
+                    self._status.showMessage(
+                        "Цена В2 должна быть числом — значение восстановлено")
+                    return
+                price2 = num
                 price1 = to_float(_item(self.materials_table, row, 3).text())
                 new_price1 = apply_price_koeff(price1, price2, self.koeff_material)
                 self._db.update_material(mid, price_2=price2)
@@ -1957,8 +2048,9 @@ class SmetaMainWindow(QMainWindow):
         """Сохраняет изменения ячейки таблицы связей в БД.
 
         Колонки 2-3 (расход) сохраняются в связь work_materials.
-        Колонки 4-5 (цена) сохраняются в карточку материала. При правке цены
-        В2, если цена В1 пустая или равна нулю, цена В1 автоматически
+        Колонки 4-5 (цена) сохраняются в карточку материала. Нечисловой или
+        пустой ввод отклоняется, прежнее значение восстанавливается. При правке
+        цены В2, если цена В1 пустая или равна нулю, цена В1 автоматически
         подставляется как В2 * koeff_price (коэффициент из настроек).
         Колонка 6 (чекбокс) — округление объёма вверх до целого.
         """
@@ -1991,7 +2083,28 @@ class SmetaMainWindow(QMainWindow):
                 self._status.showMessage(f"Округление {'вкл' if round_up else 'выкл'}: {mn}")
                 return
 
-            val = to_float(item.text())
+            val = _parse_number_or_none(item.text())
+            if val is None:
+                # Нечисловой/пустой ввод: не пишем в БД, восстанавливаем
+                # прежнее значение из базы и предупреждаем пользователя.
+                wm = self._db.get_work_with_materials(wn)
+                old_link = None
+                if wm:
+                    for m in wm.get('materials', []):
+                        if m.get('name') == mn:
+                            old_link = m
+                            break
+                if col in (2, 3) and old_link is not None:
+                    key = 'consumption_1' if col == 2 else 'consumption_2'
+                    _restore_item_text(self.links_table, row, col,
+                                       f"{float(old_link[key]):.3f}")
+                elif col in (4, 5) and old_link is not None:
+                    key = 'price_1' if col == 4 else 'price_2'
+                    _restore_item_text(self.links_table, row, col,
+                                       f"{float(old_link[key]):.2f}")
+                self._status.showMessage(
+                    "Значение должно быть числом — изменение отменено")
+                return
 
             if col == 2:
                 self._db.add_work_material_link(work_id, mat_id, val,
@@ -2000,8 +2113,7 @@ class SmetaMainWindow(QMainWindow):
                 self._db.add_work_material_link(work_id, mat_id,
                                                     to_float(_item(self.links_table, row, 2).text()), val)
             elif col == 4:
-                price2 = to_float(_item(self.links_table, row, 5).text())
-                val = apply_price_koeff(val, price2, self.koeff_material)
+                # Явно введённый 0 сохраняем как 0 (см. _on_work_item_changed).
                 self._db.update_material(mat_id, price_1=val)
             elif col == 5:
                 price1 = to_float(_item(self.links_table, row, 4).text())
@@ -2708,12 +2820,20 @@ class SmetaMainWindow(QMainWindow):
         r, c = sel[0].row(), sel[0].column()
         if r < 0 or r >= len(self.smeta_rows) or c >= len(CALC_HEADERS):
             return
+        # Вставка разрешена только в редактируемые колонки строки: номер,
+        # название, ед. изм., стоимость и строки ИТОГО/РАЗДЕЛ не вставляются.
+        target_name = str(self.smeta_rows[r][1]).strip()
+        editable = (EDITABLE_WORK if is_work(target_name)
+                    else (EDITABLE_MAT if is_material(target_name) else set()))
+        if c not in editable:
+            self._status.showMessage(
+                "Вставка в эту колонку недоступна для выбранной строки")
+            return
         self._push_undo_state()
         row_data = list(self.smeta_rows[r])
         row_data[c] = self.copied_value
         # Вставка нормы расхода или цены в строку работы/материала — локальное
         # изменение, учитываемое при выборе источника данных в пересчёте.
-        target_name = str(self.smeta_rows[r][1]).strip()
         if (is_work(target_name) or is_material(target_name)) and \
                 c in (COL_NORM1, COL_NORM2, COL_PRICE1, COL_PRICE2):
             self._smeta_local_edits = True
@@ -2979,7 +3099,6 @@ class SmetaMainWindow(QMainWindow):
             
             if parsed['title']: 
                 self.smeta_title = parsed['title'] 
-                self.title_edit.setText(self.smeta_title)
             self.title_edit.setText(self.smeta_title)
 
             self.extra_overhead1 = self.extra_overhead2 = 0.0
@@ -3454,7 +3573,12 @@ class SmetaMainWindow(QMainWindow):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
         except Exception:
-            pass
+            logger.exception("Не удалось сохранить настройки в %s", SETTINGS_FILE)
+            try:
+                self._status.showMessage(
+                    "Не удалось сохранить настройки — подробности в smeta.log")
+            except Exception:
+                pass
 
     # =======================================================================
     # Справка / Настройки

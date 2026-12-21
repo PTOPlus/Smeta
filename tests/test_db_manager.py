@@ -415,3 +415,104 @@ class TestSplitPricesSafety:
         stats = db.update_split_prices_incremental([])
         assert stats == {"added": 0, "updated": 0, "removed": 0}
         assert db.count_split_prices() == 1
+
+
+class TestSearchRegexSafety:
+    """Поиск не должен падать на regex-символах и трактовать их как шаблон."""
+
+    def test_search_works_with_regex_chars(self, db):
+        db.add_work("Кровля [рулонная]", "м2", 100.0, 90.0)
+        db.add_work("Штукатурка", "м2", 50.0, 45.0)
+        # Раньше «[» роняла .str.contains с ошибкой «unterminated character set».
+        found = db.search_works("[рулонная]")
+        assert list(found["name"]) == ["Кровля [рулонная]"]
+        assert db.search_works("(нет такого").empty
+
+    def test_search_materials_with_regex_chars(self, db):
+        db.add_material("Труба (ПВХ)", "м", 10.0, 9.0)
+        found = db.search_materials("(ПВХ)")
+        assert list(found["name"]) == ["Труба (ПВХ)"]
+
+    def test_split_prices_in_memory_regex_chars(self, db):
+        rec = {
+            "code": "A", "name": "Кабель [ВВГ]", "unit": "м",
+            "price_no_vat": 10.0, "price_vat": 12.2,
+            "kind": "материал", "group_code": "1", "group_name": "Электрика",
+        }
+        db.update_split_prices_incremental([rec])
+        # Принудительно идём через путь в памяти (split_prices_dirty).
+        db.split_prices_dirty = True
+        found = db.search_split_prices(query="[ВВГ]", kind="")
+        assert len(found) == 1
+
+    def test_split_prices_sql_like_wildcards_escaped(self, db):
+        db.update_split_prices_incremental([
+            {"code": code, "name": name, "unit": "шт",
+             "price_no_vat": 10.0, "price_vat": 12.2,
+             "kind": "материал", "group_code": "1", "group_name": "Г"}
+            for code, name in (("A", "Скидка 100%"), ("B", "Скидка 100 руб"))
+        ])
+        db.flush()
+        # «%» в запросе — обычный символ, а не «любая подстрока».
+        found = db.search_split_prices(query="100%", kind="")
+        assert list(found["name"]) == ["Скидка 100%"]
+        # «_» тоже не wildcard.
+        assert db.search_split_prices(query="Скидка_", kind="").empty
+
+
+class TestDuplicateNames:
+    """Дубликаты имён не плодятся, поиск по имени регистронезависим."""
+
+    def test_add_work_duplicate_returns_existing_id(self, db):
+        wid = db.add_work("Кровля", "м2", 100.0, 90.0)
+        same = db.add_work(" кровля ", "м2", 200.0, 180.0)
+        assert same == wid
+        assert len(db.get_works()) == 1
+
+    def test_add_material_duplicate_returns_existing_id(self, db):
+        mid = db.add_material("Техноэласт", "шт", 50.0, 45.0)
+        same = db.add_material("ТЕХНОЭЛАСТ", "шт", 60.0, 55.0)
+        assert same == mid
+        assert len(db.get_materials()) == 1
+
+    def test_get_by_name_case_insensitive(self, db):
+        db.add_work("Кровля", "м2", 100.0, 90.0)
+        db.add_material("Мат", "шт", 10.0, 9.0)
+        assert db.get_work_by_name("КРОВЛЯ") is not None
+        assert db.get_material_by_name("мат") is not None
+
+    def test_upsert_materials_bulk_case_insensitive(self, db):
+        added, updated = db.upsert_materials_bulk([
+            {"name": "Цемент", "unit": "кг", "price_1": 10.0, "price_2": 9.0},
+        ])
+        assert (added, updated) == (1, 0)
+        added, updated = db.upsert_materials_bulk([
+            {"name": "цемент", "unit": "кг", "price_1": 12.0, "price_2": 11.0},
+        ])
+        assert (added, updated) == (0, 1)
+        assert len(db.get_materials()) == 1
+
+
+class TestLegacyMigration:
+    def test_old_seven_column_format_migrates(self, tmp_path):
+        import pandas as pd
+        # Старый формат без колонок В2/расхода 2 — раньше миграция
+        # отказывалась и создавала пустую БД.
+        df = pd.DataFrame([
+            {"Работа": "Кровля", "Ед_изм_раб": "м2",
+             "Материал": "Мат", "Ед_изм": "шт",
+             "Расход_1": 2.0, "Цена_мат_1": 5.0, "Цена_раб_1": 100.0},
+        ])
+        df.to_excel(tmp_path / "smeta_db.xlsx", index=False)
+
+        manager = DatabaseManager(str(tmp_path), "smeta_db")
+        try:
+            work = manager.get_work_by_name("Кровля")
+            assert work is not None
+            assert float(work["price_1"]) == 100.0
+            mat = manager.get_material_by_name("Мат")
+            assert mat is not None
+            data = manager.get_work_with_materials("Кровля")
+            assert [m["name"] for m in data["materials"]] == ["Мат"]
+        finally:
+            manager.close()

@@ -144,6 +144,20 @@ class TestRebuildSmeta:
         out = core.rebuild_smeta(rows)
         assert any(core.is_material(str(r[1])) for r in out)
 
+    def test_material_after_section_does_not_inherit_work_volume(self):
+        # Материал после раздела не должен наследовать объём последней работы
+        # предыдущего раздела: work_vol сбрасывается на разделе.
+        rows = [
+            _make_work_row("Кровля", 10),
+            (0, "РАЗДЕЛ: Стены", "", "", "", "", "", "", "", "", ""),
+            _make_material_row("Мат", 2, 5, 2, 4, 0, 0, 0, 0),
+        ]
+        out = core.rebuild_smeta(rows)
+        mat = [r for r in out if core.is_material(str(r[1]))][0]
+        # work_vol = 1.0 → объём = 2 * 1 = 2, а не 2 * 10 = 20
+        assert mat[4] == 2
+        assert mat[8] == 2
+
 
 class TestParseExportedSheet:
     def _header(self):
@@ -168,6 +182,31 @@ class TestParseExportedSheet:
         parsed = core.parse_exported_sheet(values)
         works = [s for s in parsed["sequence"] if s[0] == "work"]
         assert works[0][2] == 0.0
+
+    def test_numbered_work_with_overhead_name_is_work(self):
+        # Пронумерованная работа «Накладные расходы на доставку» не должна
+        # перехватываться эвристикой доп. расходов.
+        values = [
+            self._header(),
+            [1, "Накладные расходы на доставку", "м2", "-", 5, 100, 500,
+             "-", 5, 90, 450],
+        ]
+        parsed = core.parse_exported_sheet(values)
+        works = [s for s in parsed["sequence"] if s[0] == "work"]
+        assert len(works) == 1
+        assert works[0][1] == "Накладные расходы на доставку"
+        assert parsed["overhead"] == (0.0, 0.0)
+
+    def test_summary_row_without_number_is_overhead(self):
+        # Сводная строка без номера в col A — по-прежнему накладные расходы.
+        values = [
+            self._header(),
+            [None, "Накладные и транспортные расходы", "", "", "", "",
+             1000, "", "", "", 900],
+        ]
+        parsed = core.parse_exported_sheet(values)
+        assert parsed["overhead"] == (1000.0, 900.0)
+        assert not [s for s in parsed["sequence"] if s[0] == "work"]
 
 
 class TestExportImportRoundtrip:
