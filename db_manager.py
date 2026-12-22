@@ -545,6 +545,17 @@ class DatabaseManager:
         if 'round_up' not in self.work_materials_cache.columns:
             self.work_materials_cache['round_up'] = 0
 
+        # Нормализация флага округления: NULL/NaN/нечисловые значения должны
+        # означать «выключено» (0), иначе bool(NaN) в get_work_with_materials
+        # даёт True и ошибочно включает округление объёма вверх.
+        self.work_materials_cache['round_up'] = (
+            pd.to_numeric(self.work_materials_cache['round_up'], errors='coerce')
+            .fillna(0)
+            .astype(int)
+            .ne(0)
+            .astype(int)
+        )
+
         # Убедимся, что типы данных корректны
         for col in ['price_1', 'price_2', 'consumption_1', 'consumption_2']:
             if col in self.works_cache.columns:
@@ -1482,11 +1493,14 @@ class DatabaseManager:
                                link['material_id'])
                 continue
             mat = matched.iloc[0]
+            round_up_val = link.get('round_up', 0)
+            if pd.isna(round_up_val):
+                round_up_val = 0
             materials.append({
                 'name': mat['name'], 'unit': mat['unit'],
                 'price_1': mat['price_1'], 'price_2': mat['price_2'],
                 'consumption_1': link['consumption_1'], 'consumption_2': link['consumption_2'],
-                'round_up': bool(link.get('round_up', 0))
+                'round_up': bool(round_up_val)
             })
 
         return {'work': work, 'materials': materials}

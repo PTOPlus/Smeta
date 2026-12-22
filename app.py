@@ -8,6 +8,8 @@ import os
 import sys
 import json
 import getpass
+import re
+import math
 from datetime import datetime
 
 
@@ -116,7 +118,13 @@ def _parse_number_or_none(text):
     """Возвращает float, если текст корректно парсится как число, иначе None.
 
     Пустая строка тоже считается некорректной (``None``): очистка ячейки
-    цены/нормы не должна молча превращаться в ноль.
+    цены/нормы не должна молча превращаться в ноль. Экспоненциальная запись
+    («1e», «1e10», «1E5») и прочие нечисловые наборы символов отклоняются:
+    ``float()`` спокойно превращает «1e10» в 10000000000.0, что для сметы
+    выглядит как опечатка пользователя.
+
+    Разрешены: знак, цифры, один десятичный разделитель (``.`` или ``,``),
+    пробелы/неразрывные пробелы как разделители разрядов.
 
     Args:
         text: текст из ячейки таблицы (str, число или None).
@@ -128,10 +136,16 @@ def _parse_number_or_none(text):
     if not s:
         return None
     s = s.replace(",", ".").replace("\xa0", "").replace(" ", "")
+    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", s):
+        return None
     try:
-        return float(s)
+        num = float(s)
     except ValueError:
         return None
+    # Бесконечность и NaN в смету не пишем.
+    if not math.isfinite(num):
+        return None
+    return num
 
 
 def _restore_item_text(table, row: int, col: int, text: str):
@@ -366,6 +380,17 @@ class SmetaMainWindow(QMainWindow):
         # между данными справочника и его собственными значениями.
         self._smeta_local_edits = False
 
+        # Несохранённые изменения сметы (с момента последней выгрузки в файл).
+        # При смене базы программа предлагает сохранить смету в файл.
+        self._smeta_unsaved = False
+        # Привязка сметы к базе и блокировка редактирования: старая смета
+        # остаётся на экране, но добавление работ из справочника другой базы
+        # и пересчёт по её нормам недоступны (см. _update_smeta_lock()).
+        # Ключ заполняется после загрузки настроек и черновика: до этого
+        # путь к активной базе ещё неизвестен (настройки читаются ниже).
+        self._smeta_db_key = None
+        self._smeta_locked = False
+
         # Черновик: состояние на момент запуска (для выхода без сохранения)
         self._skip_draft_save_on_close = False
         self._startup_draft_path = None
@@ -496,6 +521,10 @@ class SmetaMainWindow(QMainWindow):
 
         # --- Загружаем черновик ---
         self._load_draft()
+        # Смета из черновика относится к базе, с которой запустились:
+        # привязываем её к активной базе (иначе после смены базы и возврата
+        # сравнение ключей не сходилось и блокировка не снималась).
+        self._rebind_smeta_to_db()
         self._refresh_works_combo()
         self._load_column_widths()
 
@@ -780,6 +809,7 @@ class SmetaMainWindow(QMainWindow):
         btn_add = QPushButton("➕ Добавить")
         btn_add.clicked.connect(self._add_work_row)
         btn_add.setFixedWidth(110)
+        self.btn_add_work = btn_add
 
         self.vol_spin = QDoubleSpinBox()
         self.vol_spin.setRange(0.001, 999999)
@@ -809,6 +839,14 @@ class SmetaMainWindow(QMainWindow):
         add_row.addWidget(QLabel("Цена В2:"))
         add_row.addWidget(self.price2_label)
         layout.addLayout(add_row)
+
+        # Плашка блокировки: показывается, когда смета относится к другой базе
+        self.smeta_lock_banner = QLabel("⚠ База изменена, редактирование недоступно")
+        self.smeta_lock_banner.setStyleSheet(
+            "QLabel { background: #FFE1E1; color: #8B0000; border: 1px solid #C0504D;"
+            " border-radius: 3px; padding: 4px 8px; font-weight: bold; }")
+        self.smeta_lock_banner.setVisible(False)
+        layout.addWidget(self.smeta_lock_banner)
 
         # Таблица сметы
         self.smeta_table = QTableWidget()
@@ -897,6 +935,7 @@ class SmetaMainWindow(QMainWindow):
         btn_export = QPushButton("📤 Экспорт Excel"); btn_export.clicked.connect(self._export_to_excel)
         btn_import = QPushButton("📥 Импорт Excel"); btn_import.clicked.connect(self._import_from_excel)
         btn_recalc = QPushButton("🔄 Пересчитать"); btn_recalc.clicked.connect(self._recalc_smeta)
+        self.btn_recalc = btn_recalc
         btn_clear = QPushButton("🗑 Очистить смету"); btn_clear.clicked.connect(self._clear_smeta)
         btn_settings = QPushButton("⚙️ Настройки")
         btn_settings.clicked.connect(self.show_settings)
@@ -1027,6 +1066,11 @@ class SmetaMainWindow(QMainWindow):
         except Exception:
             logger.exception("Ошибка сохранения черновика при переключении базы")
 
+        # Несохранённые изменения сметы: предлагаем выгрузить файл до смены
+        # базы (иначе после переключения смета будет заблокирована).
+        if not self._confirm_save_before_switch():
+            return
+
         # Новый менеджер создаём ДО закрытия старого: если конструктор упадёт,
         # self.db_mgr остаётся рабочим соединением с прежней базой (раньше
         # старый менеджер уже был закрыт, и приложение ломалось при следующем
@@ -1067,6 +1111,9 @@ class SmetaMainWindow(QMainWindow):
         self._refresh_links_table()
         self._refresh_works_combo()
         self._refresh_split_view()
+        # Смета относится к прежнему справочнику: блокируем редактирование,
+        # чтобы нормы одной базы не смешивались с ценами другой.
+        self._update_smeta_lock()
         self._status.showMessage(f"Активная база: {os.path.join(folder, name + '.db')}")
         if getattr(new_mgr, "is_network_db", False):
             QMessageBox.warning(
@@ -2087,13 +2134,14 @@ class SmetaMainWindow(QMainWindow):
             if val is None:
                 # Нечисловой/пустой ввод: не пишем в БД, восстанавливаем
                 # прежнее значение из базы и предупреждаем пользователя.
-                wm = self._db.get_work_with_materials(wn)
                 old_link = None
-                if wm:
-                    for m in wm.get('materials', []):
-                        if m.get('name') == mn:
-                            old_link = m
-                            break
+                if col in (2, 3):
+                    wm = self._db.get_work_with_materials(wn)
+                    if wm:
+                        for m in wm.get('materials', []):
+                            if m.get('name') == mn:
+                                old_link = m
+                                break
                 if col in (2, 3) and old_link is not None:
                     key = 'consumption_1' if col == 2 else 'consumption_2'
                     _restore_item_text(self.links_table, row, col,
@@ -2235,6 +2283,8 @@ class SmetaMainWindow(QMainWindow):
         if not work_name:
             QMessageBox.warning(self, "Ошибка", "Выберите или введите название работы.")
             return
+        if not self._check_smeta_editable():
+            return
         vol = self.vol_spin.value()
         block = build_work_block(work_name, vol, None, len(self.smeta_rows) + 1, self.db_mgr)
         if block is None:
@@ -2260,6 +2310,9 @@ class SmetaMainWindow(QMainWindow):
         sel = self._smeta_table_selection.selectedRows()
         anchor_row = sel[0].row() if sel else self.smeta_table.currentRow()
         anchor_row = anchor_row if 0 <= anchor_row < len(self.smeta_rows) else None
+
+        if not self._check_smeta_editable():
+            return
 
         anchor_obj = None
         anchor_text = ""
@@ -2402,6 +2455,8 @@ class SmetaMainWindow(QMainWindow):
         пересчёт можно отменить (Ctrl+Z).
         """
         use_reference = True
+        if not self._check_smeta_editable():
+            return
         if self._smeta_local_edits:
             choice = self._ask_recalc_source()
             if choice == "cancel":
@@ -2461,6 +2516,90 @@ class SmetaMainWindow(QMainWindow):
             return "local"
         return "cancel"
 
+    # =======================================================================
+    # Блокировка сметы при смене базы
+    # =======================================================================
+    def _db_key(self):
+        """Возвращает нормализованный путь к файлу активной базы данных."""
+        return os.path.normcase(
+            os.path.abspath(os.path.join(self.db_folder, self.db_name + ".db")))
+
+    def _confirm_save_before_switch(self):
+        """Спрашивает о сохранении несохранённых изменений сметы перед сменой базы.
+
+        Returns:
+            bool: True — переключение можно продолжать, False — пользователь
+                отменил смену базы или сохранить файл не удалось.
+        """
+        if not self._smeta_unsaved or not self.smeta_rows:
+            return True
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Смена базы данных")
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setText(
+            "В смете есть несохранённые изменения.\n\n"
+            "Сохранить смету в файл перед сменой базы?"
+        )
+        btn_save = msg.addButton("Сохранить в файл", QMessageBox.ButtonRole.AcceptRole)
+        btn_skip = msg.addButton("Продолжить без сохранения", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msg.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_save)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked is None or clicked == btn_cancel:
+            return False
+        if clicked == btn_save:
+            if not self._do_export_to_excel():
+                return False
+            self._smeta_unsaved = False
+        return True
+
+    def _update_smeta_lock(self):
+        """Блокирует или разблокирует редактирование сметы при смене базы.
+
+        Старая смета остаётся открытой на экране, но её значения норм и цен
+        относятся к прежнему справочнику, поэтому кнопки добавления работ из
+        новой базы и пересчёта блокируются, а вкладка показывает плашку
+        «База изменена, редактирование недоступно». Разблокировка выполняется
+        при создании новой сметы, её очистке или импорте из Excel.
+        """
+        locked = (bool(self.smeta_rows) and self._smeta_db_key is not None
+                  and self._smeta_db_key != self._db_key())
+        self._smeta_locked = locked
+        if not locked:
+            # Пустая смета или смета текущей базы — привязываем к активной базе.
+            self._smeta_db_key = self._db_key()
+        for widget in (self.work_combo, self.vol_spin,
+                       self.btn_add_work, self.btn_recalc):
+            widget.setEnabled(not locked)
+        self.smeta_lock_banner.setVisible(locked)
+        if locked:
+            self._status.showMessage("База изменена, редактирование недоступно")
+
+    def _rebind_smeta_to_db(self):
+        """Привязывает текущую смету к активной базе и снимает блокировку."""
+        self._smeta_db_key = self._db_key()
+        self._update_smeta_lock()
+
+    def _check_smeta_editable(self):
+        """Проверяет, разрешено ли редактирование сметы.
+
+        Returns:
+            bool: True — редактирование разрешено; False — смета относится к
+                другой базе (пользователю показано предупреждение).
+        """
+        if not self._smeta_locked:
+            return True
+        QMessageBox.warning(
+            self, "Редактирование недоступно",
+            "База изменена, редактирование сметы недоступно.\n\n"
+            "Создайте новую смету, очистите её или импортируйте из Excel, "
+            "чтобы продолжить работу с текущим справочником."
+        )
+        return False
+
 
     def _clear_smeta(self):
         """Очищает смету полностью после подтверждения пользователем.
@@ -2481,6 +2620,8 @@ class SmetaMainWindow(QMainWindow):
         self._update_table_from_rows()
         self._update_totals()
         self._save_draft("row_add_delete")
+        # Смета очищена — привязываем её к активной базе и снимаем блокировку.
+        self._rebind_smeta_to_db()
         self._status.showMessage("Смета очищена")
 
     # =======================================================================
@@ -2571,6 +2712,8 @@ class SmetaMainWindow(QMainWindow):
         смету (rebuild_smeta), обновляет таблицу и черновик.
         """
         if row < 0 or row >= len(self.smeta_rows):
+            return
+        if not self._check_smeta_editable():
             return
         row_data = list(self.smeta_rows[row])
         name = str(row_data[1]).strip()
@@ -2748,6 +2891,8 @@ class SmetaMainWindow(QMainWindow):
 
     def _create_section_above(self, row: int):
         """Создаёт новый раздел выше указанной строки."""
+        if not self._check_smeta_editable():
+            return
         name, ok = QInputDialog.getText(
             self, "Новый раздел",
             "Название нового раздела:",
@@ -2770,6 +2915,8 @@ class SmetaMainWindow(QMainWindow):
 
     def _create_section_below(self, row: int):
         """Создаёт новый раздел ниже указанной строки."""
+        if not self._check_smeta_editable():
+            return
         name, ok = QInputDialog.getText(
             self, "Новый раздел",
             "Название нового раздела:",
@@ -2814,6 +2961,14 @@ class SmetaMainWindow(QMainWindow):
         """
         if self.copied_value is None:
             return
+        if not self._check_smeta_editable():
+            return
+        # Копировать можно только числовое значение: иначе проверка числа
+        # ниже отклоняла бы и нормальные строки (названия и т.п.).
+        if _parse_number_or_none(self.copied_value) is None:
+            self._status.showMessage(
+                "Скопировать можно только числовое значение")
+            return
         sel = self.smeta_table.selectedItems()
         if not sel:
             return
@@ -2829,9 +2984,17 @@ class SmetaMainWindow(QMainWindow):
             self._status.showMessage(
                 "Вставка в эту колонку недоступна для выбранной строки")
             return
+        # Копированное значение должно быть числом: «1e», «1e10» и подобный
+        # ввод не принимается, иначе в ячейку попадает 10000000000.00.
+        num = _parse_number_or_none(self.copied_value)
+        if num is None:
+            self._status.showMessage(
+                "Запомненное значение не является числом — вставка отменена")
+            return
+        # Проверка undo-состояния выполняется до записи в смету.
         self._push_undo_state()
         row_data = list(self.smeta_rows[r])
-        row_data[c] = self.copied_value
+        row_data[c] = num
         # Вставка нормы расхода или цены в строку работы/материала — локальное
         # изменение, учитываемое при выборе источника данных в пересчёте.
         if (is_work(target_name) or is_material(target_name)) and \
@@ -2851,6 +3014,8 @@ class SmetaMainWindow(QMainWindow):
         """
         selected = {idx.row() for idx in self._smeta_table_selection.selectedRows()}
         if not selected:
+            return
+        if not self._check_smeta_editable():
             return
 
         self._push_undo_state()
@@ -3002,6 +3167,7 @@ class SmetaMainWindow(QMainWindow):
             if current is None:
                 return
             self._restore_state(current)
+            self._smeta_unsaved = False
             self._status.showMessage("Черновик восстановлен")
         except Exception as e:
             self._status.showMessage(f"Ошибка загрузки черновика: {e}")
@@ -3128,6 +3294,8 @@ class SmetaMainWindow(QMainWindow):
             self.smeta_rows = rebuild_smeta(self.smeta_rows)
             self._update_table_from_rows()
             self._save_draft("import_switch")
+            # Импортированная смета собрана по активной базе — снимаем блокировку.
+            self._rebind_smeta_to_db()
 
             self._refresh_works_table()
             self._refresh_materials_table()
@@ -3652,6 +3820,8 @@ class SmetaMainWindow(QMainWindow):
     # =======================================================================
     def _push_undo_state(self):
         """Сохраняет текущее состояние в undo-стек."""
+        # Любое изменение сметы — несохранённые данные (до выгрузки в файл).
+        self._smeta_unsaved = True
         state = {
             'rows': [list(r) for r in self.smeta_rows],
             'title': self.smeta_title,
@@ -3806,6 +3976,8 @@ class SmetaMainWindow(QMainWindow):
             self.extra_table.blockSignals(False)
         self._update_table_from_rows()
         self._save_draft("row_add_delete")
+        # Новая смета собрана по активной базе — снимаем блокировку.
+        self._rebind_smeta_to_db()
         if clicked == btn_from_db:
             self._status.showMessage(f"Создана смета из базы данных (работ: {works_count})")
         else:
@@ -3891,6 +4063,7 @@ class SmetaMainWindow(QMainWindow):
                 betonopump1=self.extra_betonopump1, betonopump2=self.extra_betonopump2,
             )
             self._status.showMessage(f"Экспорт: {path}")
+            self._smeta_unsaved = False
             return True
         except Exception as e:
             QMessageBox.critical(self, "Ошибка экспорта", str(e))

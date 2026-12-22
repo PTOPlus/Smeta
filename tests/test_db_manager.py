@@ -401,6 +401,29 @@ class TestCorruptedData:
         db.reload()
         assert len(db.work_materials_cache) == 1
 
+    def test_null_round_up_treated_as_disabled(self, tmp_path):
+        # NULL/NaN в round_up не должен превращаться в True через bool(NaN).
+        manager = DatabaseManager(str(tmp_path), "null_round_up")
+        try:
+            wid = manager.add_work("Кровля", "м2", 100.0, 90.0)
+            mid = manager.add_material("Мат", "шт", 10.0, 9.0)
+            manager.add_work_material_link(wid, mid, 2.0, 1.5, round_up=False)
+            manager.flush()
+            # Имитируем NULL в колонке round_up напрямую в SQLite.
+            manager.conn.execute(
+                "UPDATE work_materials SET round_up=NULL "
+                "WHERE work_id=? AND material_id=?", (wid, mid))
+            manager.conn.commit()
+            manager.reload()
+
+            row = manager.work_materials_cache.iloc[0]
+            assert int(row["round_up"]) == 0
+            data = manager.get_work_with_materials("Кровля")
+            assert data is not None
+            assert data["materials"][0]["round_up"] is False
+        finally:
+            manager.close()
+
 
 class TestSplitPricesSafety:
     def test_empty_incremental_does_not_clear_catalog(self, db):
