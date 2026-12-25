@@ -7,3 +7,4 @@ pillow==12.3.0
 pytest==9.2.0
 setuptools==84.0.0
 pyinstaller==6.22.3
+pytest-qt==4.5.0
