@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QWidget, QTabWidget, QTableWidget,
     QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QFormLayout, QHeaderView,
-    QAbstractItemView, QDoubleSpinBox,
+    QAbstractItemView, QDoubleSpinBox, QSplitter,
 )
 from PyQt6.QtCore import Qt
 
@@ -204,24 +204,68 @@ class ReferenceTabMixin:
     def _create_links_tab(self):
         """Собирает вкладку «Связи» справочника.
 
-        Создаёт выпадающий список работ, таблицу закреплённых за выбранной
-        работой материалов (материал, единица измерения, нормы расхода и цены
-        вариантов В1/В2, признак округления) и кнопки добавления/удаления
-        связи. Список работ заполняется _refresh_link_works_combo().
+        Окно разделено на две панели: слева — список всех работ с поиском,
+        справа — таблица закреплённых за выбранной работой материалов
+        (материал, единица измерения, нормы расхода и цены вариантов В1/В2,
+        признак округления) и кнопки добавления/удаления связи. Список работ
+        заполняется _refresh_link_works_combo().
         """
         self.links_tab = QWidget()
         layout = QVBoxLayout(self.links_tab)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        combo_row = QHBoxLayout()
-        self.link_work_combo = QComboBox()
-        self.link_work_combo.setEditable(True)
-        self.link_work_combo.setFixedWidth(700)
-        self.link_work_combo.currentTextChanged.connect(self._refresh_links_table)
-        self.link_work_combo.currentTextChanged.connect(self._update_link_work_unit)
-        combo_row.addWidget(QLabel("Работа:"))
-        combo_row.addWidget(self.link_work_combo)
+        self._link_works = []
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.links_splitter = splitter
+
+        # --- Левая панель: список работ ---
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(4)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Поиск:"))
+        self.link_work_filter = QLineEdit()
+        self.link_work_filter.setPlaceholderText("Поиск работ...")
+        self.link_work_filter.textChanged.connect(self._filter_link_works)
+        filter_row.addWidget(self.link_work_filter)
+        left_layout.addLayout(filter_row)
+
+        self.links_works_table = QTableWidget()
+        self.links_works_table.setColumnCount(2)
+        self.links_works_table.setHorizontalHeaderLabels(["Работа", "Ед. изм."])
+        self.links_works_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.links_works_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.links_works_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._links_works_vheader = self._require(self.links_works_table.verticalHeader(),
+                                                  "Вертикальный заголовок списка работ связей")
+        self._links_works_hheader = self._require(self.links_works_table.horizontalHeader(),
+                                                  "Горизонтальный заголовок списка работ связей")
+        self._links_works_vheader.setVisible(False)
+        self._links_works_vheader.setDefaultSectionSize(TABLE_ROW_HEIGHT)
+        self._links_works_hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._links_works_hheader.setStretchLastSection(True)
+        self.links_works_table.itemSelectionChanged.connect(self._on_link_work_selected)
+        self._links_works_hheader.sectionResized.connect(self._save_column_widths)
+        left_layout.addWidget(self.links_works_table)
+        splitter.addWidget(left_panel)
+
+        # --- Правая панель: материалы выбранной работы ---
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+
+        header_row = QHBoxLayout()
+        header_row.addWidget(QLabel("Работа:"))
+        self.link_work_name_label = QLabel("—")
+        self.link_work_name_label.setMinimumWidth(200)
+        self.link_work_name_label.setStyleSheet(
+            "color: #333; background: #f5f5f5; padding: 2px 6px; border-radius: 3px;"
+        )
+        header_row.addWidget(self.link_work_name_label, 1)
 
         # Нередактируемое поле с единицей измерения выбранной работы
         self.link_work_unit_label = QLabel("—")
@@ -230,11 +274,9 @@ class ReferenceTabMixin:
         self.link_work_unit_label.setStyleSheet(
             "color: #555; background: #f5f5f5; padding: 2px 6px; border-radius: 3px;"
         )
-        combo_row.addWidget(QLabel("Ед. изм.:"))
-        combo_row.addWidget(self.link_work_unit_label)
-
-        combo_row.addStretch()
-        layout.addLayout(combo_row)
+        header_row.addWidget(QLabel("Ед. изм.:"))
+        header_row.addWidget(self.link_work_unit_label)
+        right_layout.addLayout(header_row)
 
         self.links_table = QTableWidget()
         self.links_table.setColumnCount(7)
@@ -251,7 +293,7 @@ class ReferenceTabMixin:
         self._links_hheader.setStretchLastSection(True)
         self._links_hheader.sectionResized.connect(self._save_column_widths)
         self.links_table.itemChanged.connect(self._on_link_item_changed)
-        layout.addWidget(self.links_table)
+        right_layout.addWidget(self.links_table)
 
         btn_row = QHBoxLayout()
         self.btn_add_link = QPushButton("➕ Добавить связь"); self.btn_add_link.clicked.connect(self._add_link)
@@ -259,6 +301,13 @@ class ReferenceTabMixin:
         btn_row.addWidget(self.btn_add_link)
         btn_row.addWidget(self.btn_remove_link)
         btn_row.addStretch()
-        layout.addLayout(btn_row)
+        right_layout.addLayout(btn_row)
+        splitter.addWidget(right_panel)
+
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([300, 900])
+        splitter.splitterMoved.connect(self._save_column_widths)
+        layout.addWidget(splitter)
 
         self._refresh_link_works_combo()

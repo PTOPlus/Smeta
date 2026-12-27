@@ -59,19 +59,23 @@ class SettingsMixin:
     def _save_column_widths(self):
         """Сохраняет ширины колонок всех таблиц в JSON-файл.
 
-        Собирает текущие ширины колонок шести таблиц (smeta_table, works_table,
-        materials_table, links_table, extra_table, split_table) и записывает их в
-        файл column_widths.json в папке базы данных. Вызывается при изменении
-        ширины любой колонки (сигнал sectionResized) и при закрытии окна.
+        Собирает текущие ширины колонок таблиц (smeta_table, works_table,
+        materials_table, links_works_table, links_table, extra_table,
+        split_table) и размер разделения панелей вкладки «Связи»
+        (links_splitter) и записывает их в файл column_widths.json в папке
+        базы данных. Вызывается при изменении ширины любой колонки (сигнал
+        sectionResized), перемещении разделителя панелей и при закрытии окна.
         """
         try:
             widths = {
                 "smeta_table": self._get_widths(self.smeta_table),
                 "works_table": self._get_widths(self.works_table),
                 "materials_table": self._get_widths(self.materials_table),
+                "links_works_table": self._get_widths(self.links_works_table),
                 "links_table": self._get_widths(self.links_table),
                 "extra_table": self._get_widths(self.extra_table),
                 "split_table": self._get_widths(self.split_table),
+                "links_splitter": list(self.links_splitter.sizes()),
             }
             path = self._column_widths_path()
             with open(path, "w", encoding="utf-8") as f:
@@ -113,9 +117,10 @@ class SettingsMixin:
         """Загружает ширины колонок всех таблиц из JSON-файла.
 
         Читает файл column_widths.json из папки базы данных и применяет
-        сохранённые ширины ко всем шести таблицам. Если файл отсутствует
-        или повреждён, метод завершается без ошибок. Вызывается при
-        инициализации главного окна.
+        сохранённые ширины ко всем таблицам, а также размер разделения
+        панелей вкладки «Связи». Если файл отсутствует или повреждён,
+        метод завершается без ошибок. Вызывается при инициализации
+        главного окна.
         """
         try:
             path = self._column_widths_path()
@@ -127,11 +132,35 @@ class SettingsMixin:
             self._apply_widths(self.smeta_table, widths.get("smeta_table"))
             self._apply_widths(self.works_table, widths.get("works_table"))
             self._apply_widths(self.materials_table, widths.get("materials_table"))
+            self._apply_widths(self.links_works_table, widths.get("links_works_table"))
             self._apply_widths(self.links_table, widths.get("links_table"))
             self._apply_widths(self.extra_table, widths.get("extra_table"))
             self._apply_widths(self.split_table, widths.get("split_table"))
+            self._apply_splitter_sizes(self.links_splitter, widths.get("links_splitter"))
         except Exception:
             logger.exception("Не удалось загрузить ширины колонок")
+
+    @staticmethod
+    def _apply_splitter_sizes(splitter, sizes):
+        """Применяет сохранённые размеры панелей QSplitter.
+
+        Args:
+            splitter (QSplitter): разделитель панелей.
+            sizes (list[int] | None): размеры панелей в пикселях. Если
+                значение None, не является списком нужной длины или
+                содержит некорректные числа — размеры не меняются.
+        """
+        if not isinstance(sizes, (list, tuple)):
+            return
+        if len(sizes) != splitter.count():
+            return
+        try:
+            values = [int(s) for s in sizes]
+        except (TypeError, ValueError):
+            return
+        if any(v <= 0 for v in values):
+            return
+        splitter.setSizes(values)
 
     @classmethod
     def _apply_widths(cls, table, widths):

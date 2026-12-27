@@ -18,3 +18,4 @@ images/
 .pytest_cache/
 *.pyc
 *.log
+db/

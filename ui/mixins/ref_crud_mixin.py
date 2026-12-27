@@ -380,32 +380,102 @@ class RefCrudMixin:
     # =======================================================================
     # СВЯЗИ
     # =======================================================================
+    def _current_link_work(self):
+        """Возвращает название работы, выбранной в списке вкладки «Связи».
+
+        Returns:
+            str: название выбранной работы («» — если ничего не выбрано).
+        """
+        row = self.links_works_table.currentRow()
+        if row < 0:
+            selected = self.links_works_table.selectedItems()
+            if not selected:
+                return ""
+            row = selected[0].row()
+        item = self.links_works_table.item(row, 0)
+        return item.text().strip() if item else ""
+
     def _refresh_link_works_combo(self):
-        """Обновляет список работ в выпадающем списке вкладки «Связи».
+        """Обновляет список работ в левой панели вкладки «Связи».
 
         Текущий выбор сохраняется, если такая работа ещё присутствует
-        в справочнике; иначе выбирается первая работа из списка.
+        в справочнике и проходит фильтр; иначе выбирается первая работа.
         """
+        cur = self._current_link_work()
         df = self._db.get_works()
-        names = df['name'].tolist() if not df.empty else []
-        cur = self.link_work_combo.currentText()
-        self.link_work_combo.blockSignals(True)
-        self.link_work_combo.clear()
-        self.link_work_combo.addItems(names)
-        if cur and cur in names:
-            self.link_work_combo.setCurrentText(cur)
-        elif names:
-            self.link_work_combo.setCurrentIndex(0)
-        self.link_work_combo.blockSignals(False)
+        works = []
+        if not df.empty:
+            for i in range(len(df)):
+                row = df.iloc[i]
+                unit = str(row['unit']).strip()
+                if unit.lower() in ("nan", "none"):
+                    unit = ""
+                works.append({'name': str(row['name']), 'unit': unit})
+        self._link_works = works
+        self._fill_link_works_table(cur)
+
+    def _filter_link_works(self, _text=None):
+        """Фильтрует список работ вкладки «Связи» по подстроке названия.
+
+        Args:
+            _text (str): текст поиска (берётся из поля, а не из сигнала).
+        """
+        self._fill_link_works_table(self._current_link_work())
+
+    def _fill_link_works_table(self, select_name):
+        """Заполняет таблицу списка работ с учётом фильтра и выбором.
+
+        Args:
+            select_name (str): название работы, которую нужно выбрать после
+                заполнения. Если такой работы в отфильтрованном списке нет,
+                выбирается первая строка.
+        """
+        q = self.link_work_filter.text().strip().lower()
+        works = [w for w in self._link_works
+                 if not q or q in w['name'].lower()]
+        table = self.links_works_table
+        table.blockSignals(True)
+        table.setRowCount(len(works))
+        for i, w in enumerate(works):
+            item_name = QTableWidgetItem(w['name'])
+            item_name.setFlags(item_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(i, 0, item_name)
+            item_unit = QTableWidgetItem(w['unit'])
+            item_unit.setFlags(item_unit.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(i, 1, item_unit)
+        selected_row = -1
+        if select_name:
+            for i, w in enumerate(works):
+                if w['name'].strip() == select_name:
+                    selected_row = i
+                    break
+        if selected_row < 0 and works:
+            selected_row = 0
+        if selected_row >= 0:
+            table.setCurrentCell(selected_row, 0)
+            table.selectRow(selected_row)
+        else:
+            table.clearSelection()
+        table.blockSignals(False)
+        self._on_link_work_selected()
+
+    def _on_link_work_selected(self):
+        """Обрабатывает выбор работы в списке вкладки «Связи».
+
+        Обновляет заголовок с названием и единицей измерения работы и
+        перезаполняет таблицу связей материалами выбранной работы.
+        """
         self._update_link_work_unit()
+        self._refresh_links_table()
 
     def _update_link_work_unit(self):
-        """Показывает единицу измерения выбранной работы справа от списка работ.
+        """Показывает название и единицу измерения выбранной работы.
 
         Для пустого выбора или отсутствующей в справочнике работы выводится
-        прочерк. Поле нередактируемое (QLabel).
+        прочерк. Поля нередактируемые (QLabel).
         """
-        wn = self.link_work_combo.currentText().strip()
+        wn = self._current_link_work()
+        self.link_work_name_label.setText(wn if wn else "—")
         unit = ""
         if wn:
             work = self._db.get_work_by_name(wn)
@@ -423,7 +493,7 @@ class RefCrudMixin:
         или отсутствующая в базе работа дают пустую таблицу.
         """
         self.links_table.blockSignals(True)
-        wn = self.link_work_combo.currentText().strip()
+        wn = self._current_link_work()
         if not wn:
             self.links_table.setRowCount(0)
             self.links_table.blockSignals(False)
@@ -467,7 +537,7 @@ class RefCrudMixin:
         if col in (0, 1):
             return
 
-        wn = self.link_work_combo.currentText().strip()
+        wn = self._current_link_work()
         mn = _item(self.links_table, row, 0).text() if self.links_table.item(row, 0) else ""
         if not wn or not mn:
             return
@@ -549,7 +619,7 @@ class RefCrudMixin:
         Последовательно запрашивается материал, затем нормы расхода для
         вариантов 1 и 2. Отмена любого диалога прерывает добавление.
         """
-        wn = self.link_work_combo.currentText().strip()
+        wn = self._current_link_work()
         if not wn:
             QMessageBox.warning(self, "Ошибка", "Выберите работу.")
             return
@@ -582,7 +652,7 @@ class RefCrudMixin:
         if row < 0:
             QMessageBox.warning(self, "Ошибка", "Выберите связь.")
             return
-        wn = self.link_work_combo.currentText().strip()
+        wn = self._current_link_work()
         mn = _item(self.links_table, row, 0).text() if self.links_table.item(row, 0) else ""
         if not wn or not mn:
             return
