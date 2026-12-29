@@ -59,9 +59,13 @@ class DraftMixin:
             return
         if not self._draft_dirty:
             return
-        self._save_draft_now()
-        self._status.showMessage(
-            f"Черновик автосохранён (каждые {self.autosave_interval_min} мин)")
+        # Смета заблокирована (относится к другой базе) — не пишем черновик,
+        # иначе смета чужой базы перезапишет черновик текущей базы.
+        if getattr(self, "_smeta_locked", False):
+            return
+        if self._save_draft_now():
+            self._status.showMessage(
+                f"Черновик автосохранён (каждые {self.autosave_interval_min} мин)")
 
     def _save_draft(self, event="any"):
         """Откладывает автосохранение черновика с учётом настроек.
@@ -83,8 +87,18 @@ class DraftMixin:
         self._draft_timer.start(self._DRAFT_DEBOUNCE_MS)
 
     def _save_draft_now(self):
-        """Немедленно записывает черновик сметы в файл."""
+        """Немедленно записывает черновик сметы в файл.
+
+        Не пишет, если смета заблокирована (относится к другой базе):
+        файл черновика общий (smeta_draft_<user>.json), и сохранение
+        сметы чужой базы перезаписало бы черновик текущей базы.
+        """
         self._draft_timer.stop()
+        if getattr(self, "_smeta_locked", False):
+            self._draft_dirty = False
+            self._status.showMessage(
+                "Смета относится к другой базе — черновик не сохранён")
+            return False
         draft_path = self._draft_path()
         try:
             current_state = {
@@ -104,8 +118,10 @@ class DraftMixin:
             with open(draft_path, 'w', encoding='utf-8') as f:
                 json.dump(draft, f, ensure_ascii=False, indent=2)
             self._draft_dirty = False
+            return True
         except Exception as e:
             self._status.showMessage(f"Ошибка сохранения черновика: {e}")
+            return False
 
     def _load_draft(self):
         """Загружает черновик сметы и запоминает его состояние на момент запуска.

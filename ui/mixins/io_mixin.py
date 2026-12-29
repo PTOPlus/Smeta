@@ -40,6 +40,13 @@ class IoMixin:
         )
         if not path:
             return
+        if self.db_mgr is None:
+            QMessageBox.warning(
+                self, "База данных",
+                "База данных не открыта — импорт сметы невозможен.\n\n"
+                "Создайте новую базу или откройте существующую на вкладке "
+                "«Справочник».")
+            return
         try:
             import openpyxl
             wb = openpyxl.load_workbook(path, data_only=True)
@@ -192,6 +199,13 @@ class IoMixin:
             if self._do_export_to_excel():
                 self.close()
         elif msg.clickedButton() == btn_save_draft:
+            if self._smeta_locked:
+                QMessageBox.warning(
+                    self, "Черновик не сохранён",
+                    "Смета относится к другой базе данных — её черновик в папке "
+                    "активной базы не сохраняется.\n\n"
+                    "Используйте «Сохранить в файл», чтобы выгрузить смету в Excel.")
+                return
             self._save_draft_now()
             self.close()
         elif msg.clickedButton() == btn_exit_no_save:

@@ -1439,6 +1439,10 @@ class DatabaseManager:
             if key in existing:
                 mid = existing[key]
                 mask = df['id'] == mid
+                # name тоже обновляем: поиск идёт по нормализованному имени
+                # (_norm_name), а в реестр записи уходит новое имя — иначе
+                # кэш расходился бы с БД после переименования.
+                df.loc[mask, 'name'] = name
                 df.loc[mask, 'unit'] = unit
                 df.loc[mask, 'price_1'] = p1
                 df.loc[mask, 'price_2'] = p2
@@ -1467,22 +1471,23 @@ class DatabaseManager:
 
     def get_work_with_materials(self, work_name: str) -> Optional[Dict]:
         """Возвращает работу со всеми привязанными материалами (JOIN).
-        
+
         Args:
             work_name (str): название работы для поиска.
-            
+
         Returns:
-            dict или None: словарь с ключами 'work' (pd.Series) и 
+            dict или None: словарь с ключами 'work' (pd.Series) и
                 'materials' (list[dict]), или None если работа не найдена.
+                Каждый материал содержит 'material_id' — id записи в
+                справочнике: UI работает по id, а не по названию, которое
+                может измениться уже после заполнения таблицы связей.
         """
         work = self.get_work_by_name(work_name)
         if work is None:
             return None
-
         work_id = work['id']
         mask = self.work_materials_cache['work_id'] == work_id
         links = self.work_materials_cache[mask]
-
         materials = []
         for _, link in links.iterrows():
             matched = self.materials_cache[self.materials_cache['id'] == link['material_id']]
@@ -1497,46 +1502,59 @@ class DatabaseManager:
             if pd.isna(round_up_val):
                 round_up_val = 0
             materials.append({
+                'material_id': int(mat['id']),
                 'name': mat['name'], 'unit': mat['unit'],
                 'price_1': mat['price_1'], 'price_2': mat['price_2'],
                 'consumption_1': link['consumption_1'], 'consumption_2': link['consumption_2'],
                 'round_up': bool(round_up_val)
             })
-
         return {'work': work, 'materials': materials}
 
-    def add_work_material_link(self, work_id: int, material_id: int, consumption_1: float, consumption_2: float, round_up: bool = False):
+    def add_work_material_link(self, work_id: int, material_id: int,
+                               consumption_1: float, consumption_2: float,
+                               round_up: Optional[bool] = None):
         """Добавляет или обновляет связь между работой и материалом.
 
-        Если связь уже существует — обновляет нормы расхода. Иначе создаёт новую
-        (регистрируется как вставка в реестр pending).
+        Если связь уже существует — обновляет нормы расхода. Иначе создаёт
+        новую (регистрируется как вставка в реестр pending).
 
         Args:
             work_id (int): id работы.
             material_id (int): id материала.
             consumption_1 (float): норма расхода варианта 1.
             consumption_2 (float): норма расхода варианта 2.
-            round_up (bool): округлять объём вверх до целого.
+            round_up (bool | None): округлять объём вверх до целого.
+                None (по умолчанию) — сохранить текущий флаг существующей
+                связи, для новой связи принять False. Так legacy-импорт
+                (save_legacy_dataframe) и повторное добавление связи не
+                сбрасывают настройку пользователя; явное True/False
+                применяется всегда.
         """
+        wid, mid = int(work_id), int(material_id)
+        mask = (self.work_materials_cache['work_id'] == wid) & (
+            self.work_materials_cache['material_id'] == mid)
+        exists = bool(mask.any())
+        if round_up is None:
+            if exists:
+                cur = self.work_materials_cache.loc[mask, 'round_up'].iloc[0]
+                round_up = bool(cur) if pd.notna(cur) else False
+            else:
+                round_up = False
+        flag = int(bool(round_up))
         row = {
-            'work_id': int(work_id), 'material_id': int(material_id),
+            'work_id': wid, 'material_id': mid,
             'consumption_1': consumption_1, 'consumption_2': consumption_2,
-            'round_up': int(round_up),
+            'round_up': flag,
         }
-        mask = (self.work_materials_cache['work_id'] == work_id) & (
-            self.work_materials_cache['material_id'] == material_id)
-
-        if mask.any():
+        if exists:
             self.work_materials_cache.loc[mask, 'consumption_1'] = consumption_1
             self.work_materials_cache.loc[mask, 'consumption_2'] = consumption_2
-            self.work_materials_cache.loc[mask, 'round_up'] = int(round_up)
-            self._register_update('work_materials', (row['work_id'], row['material_id']), row)
+            self.work_materials_cache.loc[mask, 'round_up'] = flag
+            self._register_update('work_materials', (wid, mid), row)
         else:
             self.work_materials_cache = self._append_row(
-                self.work_materials_cache,
-                [work_id, material_id, consumption_1, consumption_2, int(round_up)])
-            self._register_insert('work_materials', (row['work_id'], row['material_id']), row)
-
+                self.work_materials_cache, [wid, mid, consumption_1, consumption_2, flag])
+            self._register_insert('work_materials', (wid, mid), row)
         self.work_materials_dirty = True
         self._persist()
 

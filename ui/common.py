@@ -14,17 +14,33 @@ from app_logging import get_logger
 logger = get_logger("app")
 
 
-def _cell(value, right_align=False):
+def _cell(value, right_align=False, decimals=None):
     """Создаёт ячейку таблицы QTableWidget из значения.
 
     Args:
-        value: Любое значение; приводится к строке. None даёт пустую строку.
-        right_align (bool): Выровнять содержимое по правому краю (для чисел).
+        value: любое значение; приводится к строке. None даёт пустую строку.
+        right_align (bool): выровнять содержимое по правому краю (для чисел).
+        decimals (int | None): если задано и значение приводится к конечному
+            числу — форматирует с этим числом знаков (цены — 2, нормы — 3).
+            None сохраняет прежнее поведение (str(value)): единый формат
+            «в 2 знака» обрезал бы третий знак норм расхода, а правка
+            соседней ячейки прочитала бы обрезанное значение и записала в БД.
 
     Returns:
-        QTableWidgetItem: Готовая ячейка для вставки в таблицу.
+        QTableWidgetItem: готовая ячейка для вставки в таблицу.
     """
-    item = QTableWidgetItem(str(value) if value is not None else "")
+    if value is None:
+        text = ""
+    elif decimals is not None:
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            text = str(value)
+        else:
+            text = f"{num:.{int(decimals)}f}" if math.isfinite(num) else str(value)
+    else:
+        text = str(value)
+    item = QTableWidgetItem(text)
     if right_align:
         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     return item

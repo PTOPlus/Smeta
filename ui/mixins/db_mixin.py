@@ -114,11 +114,33 @@ class DbMixin:
             self.db_combo.blockSignals(False)
 
     def _on_db_selected(self, name):
-        """Переключается на базу, выбранную в выпадающем списке."""
+        """Переключается на базу, выбранную в выпадающем списке.
+
+        При отмене или ошибке возвращает в списке прежнюю базу: иначе список
+        показывал бы имя базы, которая фактически не открыта, а повторный
+        выбор того же пункта не породил бы сигнал currentTextChanged.
+        """
         name = (name or "").strip()
         if not name or name == self.db_name:
             return
-        self._switch_database(self.db_folder, name)
+        if not self._switch_database(self.db_folder, name):
+            self._restore_db_combo_selection()
+
+    def _restore_db_combo_selection(self):
+        """Возвращает в db_combo имя активной базы без порождения сигналов.
+
+        db_combo нередактируемый: setCurrentText() для отсутствующего в списке
+        имени не сработает, поэтому при необходимости пункт добавляется.
+        """
+        self.db_combo.blockSignals(True)
+        try:
+            idx = self.db_combo.findText(self.db_name)
+            if idx < 0:
+                self.db_combo.addItem(self.db_name)
+                idx = self.db_combo.findText(self.db_name)
+            self.db_combo.setCurrentIndex(idx)
+        finally:
+            self.db_combo.blockSignals(False)
 
     def _open_existing_db(self):
         """Открывает существующую базу данных через диалог выбора файла."""
@@ -131,7 +153,8 @@ class DbMixin:
         name = os.path.splitext(filename)[0]
         if not name:
             return
-        self._switch_database(folder, name)
+        if not self._switch_database(folder, name):
+            self._restore_db_combo_selection()
 
     def _switch_database(self, folder, name):
         """Переключает приложение на указанную базу данных.
@@ -142,6 +165,10 @@ class DbMixin:
         Args:
             folder (str): папка с файлом базы данных.
             name (str): имя базы (без расширения).
+
+        Returns:
+            bool: True — переключение выполнено; False — пользователь отменил
+                смену базы или базу открыть не удалось (текущая база остаётся).
         """
         try:
             if self._autosave_event_enabled("import_switch"):
@@ -152,7 +179,7 @@ class DbMixin:
         # Несохранённые изменения сметы: предлагаем выгрузить файл до смены
         # базы (иначе после переключения смета будет заблокирована).
         if not self._confirm_save_before_switch():
-            return
+            return False
 
         # Новый менеджер создаём ДО закрытия старого: если конструктор упадёт,
         # self.db_mgr остаётся рабочим соединением с прежней базой (раньше
@@ -162,7 +189,7 @@ class DbMixin:
             new_mgr = DatabaseManager(folder, name)
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Не удалось открыть базу данных:\n{e}")
-            return
+            return False
 
         if self.db_mgr is not None:
             try:
@@ -204,6 +231,7 @@ class DbMixin:
                 "Выбранная база данных расположена на сетевом ресурсе.\n"
                 "Режим WAL отключён; при одновременной работе возможны задержки."
             )
+        return True
 
     def _show_startup_db_dialog(self):
         """Показывает диалог выбора базы данных при запуске, если настройки недоступны.
@@ -247,7 +275,10 @@ class DbMixin:
             # Создаём новую базу
             try:
                 os.makedirs(new_folder, exist_ok=True)
-                self._switch_database(new_folder, new_name)
+                # _switch_database возвращает False при отмене или ошибке —
+                # в этом случае сообщение «База создана» показывать нельзя.
+                if not self._switch_database(new_folder, new_name):
+                    return
 
                 self._status.showMessage(f"База создана: {os.path.join(new_folder, new_name + '.db')}")
                 QMessageBox.information(self, "База создана",

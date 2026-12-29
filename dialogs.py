@@ -18,6 +18,7 @@ from constants import (
     AUTOSAVE_MODE_INTERVAL, AUTOSAVE_INTERVAL_DEFAULT_MIN,
     AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX,
     UNDO_LIMIT_DEFAULT, UNDO_LIMIT_MIN, UNDO_LIMIT_MAX,
+    KOEFF_MIN, KOEFF_MAX,
 )
 
 
@@ -204,11 +205,11 @@ class SettingsDialog(QDialog):
         folder_w = QLineEdit()
         export_w = QLineEdit()
         koeff_work_w = QDoubleSpinBox()
-        koeff_work_w.setRange(0.1, 3.0)
+        koeff_work_w.setRange(KOEFF_MIN, KOEFF_MAX)
         koeff_work_w.setDecimals(3)
         koeff_work_w.setValue(1.0)
         koeff_mat_w = QDoubleSpinBox()
-        koeff_mat_w.setRange(0.1, 3.0)
+        koeff_mat_w.setRange(KOEFF_MIN, KOEFF_MAX)
         koeff_mat_w.setDecimals(3)
         koeff_mat_w.setValue(1.0)
 
@@ -484,11 +485,15 @@ class SectionDialog(QDialog):
             self.list_widget.setItem(i, 1, QTableWidgetItem(sec))
 
     def _add_section(self):
-        """Добавляет раздел из поля ввода; дубликаты отклоняются с предупреждением."""
+        """Добавляет раздел из поля ввода; дубликаты отклоняются с предупреждением.
+
+        Проверка дубликатов регистронезависимая: «Кровля» и «кровля» — один
+        раздел (сравнение по casefold, как в db_manager._norm_name).
+        """
         name = self.name_edit.text().strip()
         if not name:
             return
-        if name in self.sections:
+        if any(name.casefold() == s.casefold() for s in self.sections):
             QMessageBox.warning(self, "Ошибка", "Раздел уже существует.")
             return
         self.sections.append(name)

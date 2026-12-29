@@ -4,7 +4,7 @@ import os
 import json
 
 from PyQt6.QtWidgets import QTableWidget, QDialog, QMessageBox
-from PyQt6.QtCore import QByteArray
+from PyQt6.QtCore import QByteArray, QTimer
 
 from constants import (
     COLUMN_WIDTHS_FILE, SETTINGS_FILE, DRAFT_FILE,
@@ -13,6 +13,7 @@ from constants import (
     AUTOSAVE_INTERVAL_DEFAULT_MIN, AUTOSAVE_INTERVAL_MIN, AUTOSAVE_INTERVAL_MAX,
     AUTOSAVE_EVENTS,
 )
+from smeta_core import clamp_koeff
 from dialogs import SettingsDialog
 from app_logging import get_logger
 from ui.common import _user_suffix, _get_base_dir, _is_dir_writable
@@ -22,6 +23,10 @@ logger = get_logger("app")
 
 class SettingsMixin:
     """Сохранение/загрузка настроек, ширин колонок и геометрии окна."""
+
+    # Дебаунс записи ширин колонок (мс): сигнал sectionResized приходит
+    # на каждое движение разделителя.
+    _COLUMN_WIDTHS_DEBOUNCE_MS = 800
 
     # ------------------------------------------------------------------
     # Пользовательские пути локальных файлов + однократная миграция
@@ -65,7 +70,22 @@ class SettingsMixin:
         (links_splitter) и записывает их в файл column_widths.json в папке
         базы данных. Вызывается при изменении ширины любой колонки (сигнал
         sectionResized), перемещении разделителя панелей и при закрытии окна.
+
+        Запись откладывается на дебаунс (_COLUMN_WIDTHS_DEBOUNCE_MS): сигнал
+        sectionResized приходит на каждое движение разделителя, а перетаскивание
+        заголовок-заголовка вызывает его десятки раз — без дебаунса файл
+        переписывался бы на каждый пиксель.
         """
+        timer = getattr(self, "_column_widths_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._save_column_widths_now)
+            self._column_widths_timer = timer
+        timer.start(self._COLUMN_WIDTHS_DEBOUNCE_MS)
+
+    def _save_column_widths_now(self):
+        """Немедленно записывает ширины колонок в файл (без дебаунса)."""
         try:
             widths = {
                 "smeta_table": self._get_widths(self.smeta_table),
@@ -257,14 +277,18 @@ class SettingsMixin:
                 else:
                     logger.warning("Папка экспорта из настроек недоступна: %s. Используется: %s",
                                    candidate, self.export_folder)
+            # Коэффициенты В1 от В2 ограничиваются диапазоном KOEFF_MIN..KOEFF_MAX
+            # (те же границы, что в диалоге настроек): в settings.json можно
+            # записать любое число, а нулевой/отрицательный коэффициент ломает
+            # автоподстановку. Логика clamp — в smeta_core.clamp_koeff.
             if "koeff_work" in settings:
-                self.koeff_work = settings["koeff_work"]
+                self.koeff_work = clamp_koeff(settings["koeff_work"])
             elif "koeff_price" in settings:
                 # Обратная совместимость со старой настройкой koeff_price
-                self.koeff_work = settings["koeff_price"]
-                self.koeff_material = settings["koeff_price"]
+                self.koeff_work = clamp_koeff(settings["koeff_price"])
+                self.koeff_material = clamp_koeff(settings["koeff_price"])
             if "koeff_material" in settings:
-                self.koeff_material = settings["koeff_material"]
+                self.koeff_material = clamp_koeff(settings["koeff_material"])
 
             # История действий (Undo/Redo): лимит запоминаемых действий.
             try:
@@ -335,8 +359,13 @@ class SettingsMixin:
         })
         if dlg.exec() == QDialog.DialogCode.Accepted:
             values = dlg.get_values()
-            if values['folder']:
-                self.db_folder = values['folder']
+            new_folder = values['folder']
+            # Папку не присваиваем заранее: _switch_database сначала сохраняет
+            # черновик текущей базы, и _draft_path() должен указывать на СТАРУЮ
+            # папку, иначе смета старой базы попадёт в черновик новой.
+            folder_changed = bool(new_folder) and (
+                os.path.normcase(os.path.abspath(new_folder))
+                != os.path.normcase(os.path.abspath(self.db_folder)))
             if values['export']:
                 self.export_folder = values['export']
             self.koeff_work = values['koeff_work']
@@ -345,10 +374,27 @@ class SettingsMixin:
             self.autosave_mode = values['autosave_mode']
             self.autosave_interval_min = values['autosave_interval_min']
             self.autosave_events = values['autosave_events']
-            # Новый лимит применяем сразу: лишние состояния из стека отбрасываем.
             if len(self._undo_stack) > self.undo_limit:
                 self._undo_stack = self._undo_stack[-self.undo_limit:]
             self._apply_autosave_settings()
             self._update_koeff_label()
-            self._save_settings()
-            self._status.showMessage("Настройки сохранены")
+            if folder_changed:
+                try:
+                    os.makedirs(new_folder, exist_ok=True)
+                except OSError as e:
+                    QMessageBox.critical(self, "Ошибка",
+                                         f"Не удалось создать папку базы:\n{e}")
+                    self._save_settings()
+                    self._status.showMessage("Папка базы не изменена")
+                    return
+                # Остальные настройки уже присвоены — _switch_database сам
+                # запишет их в settings.json вместе с новым путём.
+                if not self._switch_database(new_folder, self.db_name):
+                    self._save_settings()   # db_folder прежний → возвращаем его в файл
+                    self._status.showMessage(
+                        "Папка базы не изменена — остальные настройки применены")
+                    return
+                self._status.showMessage("Настройки сохранены, база переоткрыта")
+            else:
+                self._save_settings()
+                self._status.showMessage("Настройки сохранены")

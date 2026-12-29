@@ -12,6 +12,9 @@ from split_form import export_split_prices_to_excel, KIND_MATERIAL, KIND_MACHINE
 from widgets import SplitPriceTableModel, SplitFormLoadThread
 from constants import TABLE_ROW_HEIGHT, SPLIT_DEFAULT_WIDTHS
 
+from app_logging import get_logger
+logger = get_logger("app")
+
 
 class SplitTabMixin:
     """Собирает вкладку «Сплит-форма (цены)» и обрабатывает загрузку/выгрузку."""
@@ -120,9 +123,33 @@ class SplitTabMixin:
 
         # Поток загрузки
         self.split_load_thread = None
+        self._split_shutting_down = False
 
         # Первоначальное заполнение данными из текущей базы
         self._refresh_split_view()
+
+    def _shutdown_split_load(self, timeout_ms: int = 10000) -> bool:
+        """Останавливает фоновую загрузку перед закрытием окна.
+
+        Сначала гасим обработку сигналов (иначе queued-сигнал ready придёт
+        после db.close() и запишет в закрытое соединение), затем просим
+        отмену и ждём. Таймаут конечный: не остановился — закрытие отменяем,
+        удалять работающий QThread нельзя.
+        """
+        thread = getattr(self, "split_load_thread", None)
+        if thread is None:
+            return True
+        self._split_shutting_down = True
+        if thread.isRunning():
+            self._status.showMessage("Остановка загрузки сплит-формы...")
+            thread.cancel()
+            if not thread.wait(timeout_ms):
+                logger.error("Загрузка не завершилась за %d мс — закрытие отменено",
+                             timeout_ms)
+                self._split_shutting_down = False
+                return False
+        self.split_load_thread = None
+        return True
 
     def _refresh_split_view(self):
         """Перезаполняет таблицу сплит-формы отфильтрованными данными.
@@ -130,6 +157,10 @@ class SplitTabMixin:
         Сортировка по колонке сохраняется, ширины колонок не меняются —
         они задаются один раз (или восстанавливаются из column_widths.json).
         """
+        if self.db_mgr is None:
+            self._split_model.set_data(None)
+            self.split_count_label.setText("Записей: 0")
+            return
         query = self.split_filter_edit.text().strip()
         kind = self.split_kind_combo.currentText().strip()
         kind = kind if kind != "Все" else ""
@@ -152,6 +183,9 @@ class SplitTabMixin:
 
     def _load_split_form(self):
         """Открывает диалог выбора файла и запускает загрузку в отдельном потоке."""
+        if self.db_mgr is None:
+            QMessageBox.warning(self, "Ошибка", "База данных не открыта.")
+            return
         if self.split_load_thread is not None and self.split_load_thread.isRunning():
             QMessageBox.warning(self, "Ошибка", "Загрузка уже выполняется.")
             return
@@ -167,7 +201,7 @@ class SplitTabMixin:
         self.split_progress.setRange(0, 0)  # индикатор ожидания до первой пачки строк
         self._status.showMessage("Загрузка сплит-формы...")
 
-        self.split_load_thread = SplitFormLoadThread(path)
+        self.split_load_thread = SplitFormLoadThread(path, self)
         self.split_load_thread.progress.connect(self._on_split_load_progress)
         self.split_load_thread.ready.connect(self._on_split_load_ready)
         self.split_load_thread.error.connect(self._on_split_load_error)
@@ -183,6 +217,8 @@ class SplitTabMixin:
 
     def _on_split_load_progress(self, processed, total):
         """Обновляет прогресс-бар при чтении сплит-формы."""
+        if self._split_shutting_down:
+            return
         if self.split_progress.maximum() == 0:
             self.split_progress.setRange(0, max(total, 1))
         self.split_progress.setValue(processed)
@@ -190,6 +226,8 @@ class SplitTabMixin:
 
     def _on_split_load_ready(self, records, stats):
         """Обрабатывает успешное завершение загрузки сплит-формы."""
+        if self._split_shutting_down:
+            return
         if stats.get('cancelled'):
             self._status.showMessage("Загрузка отменена — данные не изменены")
             return
@@ -219,18 +257,38 @@ class SplitTabMixin:
 
     def _on_split_load_error(self, error_msg):
         """Обработка ошибки при загрузке сплит-формы."""
+        if self._split_shutting_down:
+            return
         self._status.showMessage(f"Ошибка загрузки: {error_msg}")
         QMessageBox.critical(self, "Ошибка загрузки", f"Не удалось загрузить файл:\n{error_msg}")
 
     def _on_split_load_finished(self):
-        """Завершает загрузку: скрывает прогресс и кнопку отмены."""
+        """Завершает загрузку: скрывает прогресс и кнопку отмены.
+
+        finished — queued-сигнал: между его отправкой и обработкой
+        пользователь мог начать новую загрузку. Поэтому удаляем только
+        тот объект, который передал сигнал, и только если он не работает.
+        """
+        if self._split_shutting_down:
+            return
+
         self.split_progress.setVisible(False)
         self.split_cancel_btn.setVisible(False)
         self.split_cancel_btn.setEnabled(True)
-        self.split_load_thread = None
+        # sender() — поток, отправивший сигнал finished. Если пользователь
+        # уже начал новую загрузку, в атрибуте лежит другой (работающий)
+        # поток — его трогать нельзя.
+        thread = self.sender()
+        if thread is not None and not thread.isRunning():
+            thread.deleteLater()
+        if self.split_load_thread is thread:
+            self.split_load_thread = None
 
     def _export_split_prices(self):
         """Выгружает справочник цен из сплит-формы в Excel."""
+        if self.db_mgr is None:
+            QMessageBox.warning(self, "Ошибка", "База данных не открыта.")
+            return
         df = self._db.get_split_prices()
         if df.empty:
             QMessageBox.warning(self, "Ошибка", "Справочник цен пуст. Сначала загрузите сплит-форму.")
@@ -253,6 +311,14 @@ class SplitTabMixin:
 
     def _clear_split_prices(self):
         """Очищает справочник цен из сплит-формы."""
+        if self.db_mgr is None:
+            QMessageBox.warning(
+                self, "База данных",
+                "База данных не открыта.\n\n"
+                "Создайте новую базу или откройте существующую на вкладке "
+                "«Справочник» (кнопки «Новая база» / «Открыть базу...»).")
+            return
+            
         reply = QMessageBox.question(
             self, "Подтверждение",
             "Очистить весь справочник цен сплит-формы?",
@@ -297,13 +363,14 @@ class SplitTabMixin:
             rec = self._split_record_at(row_index.row())
             if rec is None:
                 continue
-            name = str(rec['name']).strip()
+            # str(None) дал бы материал с названием "None" — нормализуем.
+            name = str(rec['name']).strip() if rec['name'] is not None else ""
             if not name:
                 continue
             price_vat = float(rec['price_vat'] or 0.0)
             items.append({
                 'name': name,
-                'unit': str(rec['unit']).strip(),
+                'unit': str(rec['unit']).strip() if rec['unit'] is not None else "",
                 'price_1': round(price_vat * self.koeff_material, 2),
                 'price_2': price_vat,
             })

@@ -9,7 +9,7 @@ constants.py
 # Название и версия приложения. Единственное место, где задаётся номер версии:
 # заголовок окна, диалог «О программе» и другие надписи берут значения отсюда.
 APP_NAME = "Сметчик PRO"
-APP_VERSION = "5.5.2"
+APP_VERSION = "5.5.3"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 DRAFT_FILE = "smeta_draft.json"
@@ -37,6 +37,11 @@ EDITABLE_MAT = {COL_NORM1, COL_PRICE1, COL_NORM2, COL_PRICE2}
 # Файл для сохранения ширин колонок
 COLUMN_WIDTHS_FILE = "column_widths.json"
 SETTINGS_FILE = "settings.json"
+
+# Диапазон коэффициента автоподстановки цены В1 от В2 (диалог настроек
+# и загрузка settings.json используют одни и те же границы).
+KOEFF_MIN = 0.1
+KOEFF_MAX = 3.0
 
 # Ширины колонок таблицы сплит-формы по умолчанию
 # (порядок = SplitPriceTableModel.SPLIT_COLUMNS)

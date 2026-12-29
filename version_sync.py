@@ -21,9 +21,9 @@ logger = get_logger("version_sync")
 
 README_NAME = "README.md"
 
-# «# Сметчик PRO 5.4.7» — заголовок README.
+# «# Сметчик PRO X.Y.Z» — заголовок README.
 _HEADER_RE = re.compile(r"(^#[ \t]*Сметчик[ \t]+PRO[ \t]+)(\d+\.\d+\.\d+)", re.MULTILINE)
-# «    Версия: 5.4.7» — строка с версией в конце файла.
+# «    Версия: X.Y.Z» — строка с версией в конце файла.
 _VERSION_LINE_RE = re.compile(r"(^[ \t]*Версия:[ \t]*)(\d+\.\d+\.\d+)", re.MULTILINE)
 
 

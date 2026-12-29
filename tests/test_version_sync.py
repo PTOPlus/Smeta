@@ -22,29 +22,29 @@ def readme(tmp_path):
 
 
 def test_sync_updates_header_and_line(readme):
-    assert version_sync.sync_readme_version(readme, version="5.4.7") is True
+    assert version_sync.sync_readme_version(readme, version="0.0.0") is True
     with open(readme, "rb") as f:
         text = f.read().decode("utf-8")
-    assert "# Сметчик PRO 5.4.7" in text
-    assert "Версия: 5.4.7" in text
+    assert "# Сметчик PRO 0.0.0" in text
+    assert "Версия: 0.0.0" in text
     assert "1.0.0" not in text
 
 
 def test_sync_is_idempotent(readme):
-    assert version_sync.sync_readme_version(readme, version="5.4.7") is True
+    assert version_sync.sync_readme_version(readme, version="0.0.0") is True
     mtime = os.path.getmtime(readme)
     # Повторный вызов не должен менять файл.
-    assert version_sync.sync_readme_version(readme, version="5.4.7") is False
+    assert version_sync.sync_readme_version(readme, version="0.0.0") is False
     assert os.path.getmtime(readme) == mtime
 
 
 def test_sync_missing_file_returns_false(tmp_path):
     missing = os.path.join(str(tmp_path), "absent.md")
-    assert version_sync.sync_readme_version(missing, version="5.4.7") is False
+    assert version_sync.sync_readme_version(missing, version="0.0.0") is False
 
 
 def test_sync_preserves_other_content(readme):
-    version_sync.sync_readme_version(readme, version="5.4.7")
+    version_sync.sync_readme_version(readme, version="0.0.0")
     with open(readme, encoding="utf-8") as f:
         text = f.read()
     assert "Текст README." in text

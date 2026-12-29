@@ -47,6 +47,10 @@ class SmetaEditMixin:
         if not work_name:
             QMessageBox.warning(self, "Ошибка", "Выберите или введите название работы.")
             return
+        if self.db_mgr is None:
+            # Без открытой базы build_work_block упал бы с TypeError на None.
+            QMessageBox.warning(self, "Ошибка", "База данных не открыта.")
+            return
         if not self._check_smeta_editable():
             return
         vol = self.vol_spin.value()
@@ -168,6 +172,11 @@ class SmetaEditMixin:
         Перед пересчётом текущее состояние сохраняется в undo-стек, поэтому
         пересчёт можно отменить (Ctrl+Z).
         """
+        if self.db_mgr is None:
+            # resync_smeta_with_db работает с db_manager: без базы пересчёт
+            # по справочнику невозможен.
+            QMessageBox.warning(self, "Ошибка", "База данных не открыта.")
+            return
         use_reference = True
         if not self._check_smeta_editable():
             return
@@ -178,11 +187,10 @@ class SmetaEditMixin:
             use_reference = (choice == "reference")
 
         self._push_undo_state()
-        if self.db_mgr is not None:
-            try:
-                self._db.flush()
-            except Exception as e:
-                self._status.showMessage(f"Не удалось сохранить базу: {e}")
+        try:
+            self._db.flush()
+        except Exception as e:
+            self._status.showMessage(f"Не удалось сохранить базу: {e}")
 
         if use_reference:
             self.smeta_rows = resync_smeta_with_db(self.smeta_rows, None, self.db_mgr)
@@ -724,7 +732,8 @@ class SmetaEditMixin:
 
         Создаёт временный QDoubleSpinBox, позиционированный поверх ячейки,
         для удобного редактирования числовых значений. При завершении редактирования
-        сохраняет значение в ячейку и эмулирует сигнал cellChanged.
+        сохраняет значение в ячейку: setText сам порождает cellChanged,
+        ручной emit не нужен (он давал второй push в undo-стек).
 
         Args:
             row (int): строка ячейки.
@@ -755,11 +764,24 @@ class SmetaEditMixin:
         spin.show()
         spin.raise_()
 
+        # Защита от двойного срабатывания: editingFinished может прийти
+        # дважды (Enter + потеря фокуса), а второй раз cellChanged привёл бы
+        # к лишнему push в undo-стек и очистке redo.
+        finished = False
+
         def on_spin_finished():
-            """Завершает редактирование: записывает значение и удаляет spinbox."""
+            """Завершает редактирование: записывает значение и удаляет spinbox.
+
+            setText() на разблокированной таблице уже порождает cellChanged →
+            _on_extra_table_changed (push undo + сохранение). Ручной emit
+            не нужен — он давал бы второй push в undo-стек.
+            """
+            nonlocal finished
+            if finished:
+                return
+            finished = True
             val = spin.value()
             _item(self.extra_table, row, col).setText(f"{val:.2f}")
-            self.extra_table.cellChanged.emit(row, col)
             spin.deleteLater()
 
         spin.editingFinished.connect(on_spin_finished)

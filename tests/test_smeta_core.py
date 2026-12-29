@@ -3,6 +3,7 @@
 import math
 
 import smeta_core as core
+from constants import KOEFF_MIN, KOEFF_MAX
 
 
 class TestToFloat:
@@ -37,6 +38,26 @@ class TestApplyPriceKoeff:
 
     def test_no_p2_keeps_zero(self):
         assert core.apply_price_koeff(0, 0, 1.2) == 0.0
+
+
+class TestClampKoeff:
+    def test_within_range(self):
+        assert core.clamp_koeff(1.5) == 1.5
+
+    def test_clamps_high(self):
+        assert core.clamp_koeff(99.0) == KOEFF_MAX
+
+    def test_clamps_low(self):
+        assert core.clamp_koeff(0.0) == KOEFF_MIN
+        assert core.clamp_koeff(-5.0) == KOEFF_MIN
+
+    def test_non_numeric_returns_default(self):
+        assert core.clamp_koeff("abc") == 1.0
+        assert core.clamp_koeff(None) == 1.0
+        assert core.clamp_koeff(None, default=2.0) == 2.0
+
+    def test_string_number(self):
+        assert core.clamp_koeff("1.25") == 1.25
 
 
 class TestRowPredicates:

@@ -214,11 +214,24 @@ class SmetaTabMixin:
         """Обновляет список работ в выпадающем списке вкладки «Смета».
 
         Текущий выбор сохраняется, если такая работа ещё есть в справочнике;
-        иначе выбирается первая работа. Список справочника также запоминается
+        иначе выбирается первая работа. Список справочника запоминается
         в self.works_combo_list.
+
+        Метки цен обновляются явно: сигналы комбобокса на время заполнения
+        заблокированы, поэтому программный выбор не вызывает
+        _on_work_combo_changed и метки показывали бы цены прежней работы.
         """
+        if self.db_mgr is None:
+            self.work_combo.blockSignals(True)
+            self.work_combo.clear()
+            self.work_combo.blockSignals(False)
+            self.works_combo_list = []
+            self.price1_label.setText("—")
+            self.price2_label.setText("—")
+            return
         df = self._db.get_works()
         names = df['name'].tolist() if not df.empty else []
+        self.works_combo_list = list(names)
         cur = self.work_combo.currentText()
         self.work_combo.blockSignals(True)
         self.work_combo.clear()
@@ -228,20 +241,33 @@ class SmetaTabMixin:
         elif names:
             self.work_combo.setCurrentIndex(0)
         self.work_combo.blockSignals(False)
+        self._on_work_combo_changed(self.work_combo.currentText())
 
     def _on_work_combo_changed(self, text):
         """Показывает цены выбранной работы на панели добавления.
 
         Args:
             text (str): Название работы из выпадающего списка. Для пустого
-                текста и неизвестных работ цены не обновляются.
+                текста и неизвестных работ цены сбрасываются в «—», чтобы
+                не показывать цены прежней работы.
         """
         if not text:
+            self.price1_label.setText("—")
+            self.price2_label.setText("—")
+            return
+        if self.db_mgr is None:
+            self.price1_label.setText("—")
+            self.price2_label.setText("—")
             return
         work = self._db.get_work_by_name(text)
         if work is not None:
             self.price1_label.setText(f"{float(_series_value(work, 'price_1')):.2f}")
             self.price2_label.setText(f"{float(_series_value(work, 'price_2')):.2f}")
+        else:
+            # Работа не найдена в справочнике — сбрасываем метки, иначе
+            # остаются цены предыдущей выбранной работы.
+            self.price1_label.setText("—")
+            self.price2_label.setText("—")
 
     def _on_title_changed(self, text):
         self.smeta_title = text.strip() if text else "Смета"

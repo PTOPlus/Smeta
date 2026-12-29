@@ -515,6 +515,28 @@ class TestDuplicateNames:
         assert (added, updated) == (0, 1)
         assert len(db.get_materials()) == 1
 
+    def test_upsert_materials_bulk_renames_cache(self, db):
+        """Переименование через upsert обновляет имя и в кэше, и в БД.
+
+        Поиск идёт по нормализованному имени (_norm_name), поэтому
+        «Цемент» и «цемент» — одна запись. Ранее кэш сохранял старое имя,
+        а в БД уходило новое — кэш и БД расходились.
+        """
+        db.upsert_materials_bulk([
+            {"name": "Цемент", "unit": "кг", "price_1": 10.0, "price_2": 9.0},
+        ])
+        added, updated = db.upsert_materials_bulk([
+            {"name": "цемент", "unit": "кг", "price_1": 12.0, "price_2": 11.0},
+        ])
+        assert (added, updated) == (0, 1)
+        # Кэш обновлён
+        assert list(db.get_materials()["name"]) == ["цемент"]
+        # После перезагрузки имя тоже новое
+        db.flush()
+        db.reload()
+        assert list(db.get_materials()["name"]) == ["цемент"]
+        assert db.get_material_by_name("Цемент") is not None
+
 
 class TestLegacyMigration:
     def test_old_seven_column_format_migrates(self, tmp_path):

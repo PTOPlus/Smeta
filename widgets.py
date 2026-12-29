@@ -200,13 +200,16 @@ class SplitFormLoadThread(QThread):
     error = pyqtSignal(str)
     progress = pyqtSignal(int, int)
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, parent=None):
         """Создаёт поток для чтения файла.
 
         Args:
             path (str): путь к файлу .xlsx.
+            parent (QObject, optional): родительский объект. Передавайте
+                главное окно, чтобы C++-объект потока владел Python-ссылкой
+                и не удалялся преждевременно при обнулении последней ссылки.
         """
-        super().__init__()
+        super().__init__(parent)
         self.path = path
         self._cancelled = False
 

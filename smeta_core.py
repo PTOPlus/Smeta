@@ -77,6 +77,31 @@ def apply_price_koeff(price_1, price_2, koeff):
         return round(p2 * to_float(koeff, 1.0), 2)
     return p1
 
+def clamp_koeff(value, default=1.0):
+    """Ограничивает коэффициент цены В1 от В2 диапазоном из констант.
+
+    Значение из настроек (settings.json) может быть любым числом или даже
+    нечисловым — нулевой/отрицательный коэффициент ломает автоподстановку
+    цены В1. Нечисловое и неконечное (NaN/±inf) значение заменяется default:
+    min(KOEFF_MAX, nan) возвращает KOEFF_MAX (сравнение с NaN ложно), поэтому
+    без проверки isfinite битый settings.json утраивал бы цены.
+
+    Args:
+        value: коэффициент из настроек (число или строка).
+        default (float): значение по умолчанию при некорректном вводе.
+
+    Returns:
+        float: коэффициент в допустимом диапазоне либо default.
+    """
+    from constants import KOEFF_MIN, KOEFF_MAX
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    return max(KOEFF_MIN, min(KOEFF_MAX, v))
+
 def is_section(name) -> bool:
     """Проверяет, является ли строка разделом сметы.
     
@@ -194,6 +219,9 @@ def build_work_block(work_name, vol, db, next_num, db_manager=None):
         list или None: список кортежей строк (работа, материалы, итог),
             или None если работа не найдена в базе.
     """
+    if db_manager is None and db is None:
+        return None
+
     if db_manager is not None:
         work_data = db_manager.get_work_with_materials(work_name)
         if work_data is None:

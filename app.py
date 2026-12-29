@@ -422,6 +422,15 @@ class SmetaMainWindow(
         Имя параметра совпадает с базовым (``QWidget.closeEvent``) — иначе
         статический анализатор считает переопределение несовместимым.
         """
+        if not self._shutdown_split_load():
+            QMessageBox.information(
+                self, "Загрузка сплит-формы",
+                "Не удалось остановить загрузку сплит-формы.\n\n"
+                "Дождитесь её завершения (или отмените кнопкой «Отмена» на "
+                "вкладке «Сплит-форма (цены)») и повторите выход.")
+            if a0 is not None:
+                a0.ignore()
+            return
         # Останавливаем таймеры, чтобы они не обращались к удалённым виджетам
         self.killTimer(self.datetime_timer)
         poll_timer = getattr(self, "_db_poll_timer", None)
@@ -430,14 +439,31 @@ class SmetaMainWindow(
         autosave_timer = getattr(self, "_autosave_timer", None)
         if autosave_timer is not None:
             autosave_timer.stop()
+        widths_timer = getattr(self, "_column_widths_timer", None)
+        if widths_timer is not None:
+            widths_timer.stop()
+        draft_timer = getattr(self, "_draft_timer", None)
+        if draft_timer is not None:
+            draft_timer.stop()
         if self._skip_draft_save_on_close:
             self._restore_startup_draft()
+        elif getattr(self, "_smeta_locked", False):
+            # Смета заблокирована: она относится к другой базе, а файл
+            # черновика общий (smeta_draft_<user>.json). Сохранение
+            # перезаписало бы черновик текущей базы сметой чужой базы.
+            # При этом откат к снимку запуска не делаем: снимок сделан для
+            # другой базы и может её черновик испортить.
+            logger.warning(
+                "Закрытие с заблокированной сметой: черновик не сохранён "
+                "(смета относится к другой базе)")
         elif self._autosave_event_enabled("close_window"):
             # Сохраняем при закрытии, если разрешено событие «Закрытие окна»
             # (в режиме «по времени» — всегда, чтобы записать накопленное).
             self._save_draft_now()
         self._skip_draft_save_on_close = False
-        self._save_column_widths()
+        # При закрытии пишем ширины колонок немедленно: отложенный таймер
+        # не сработает после уничтожения виджета.
+        self._save_column_widths_now()
         self._save_window_geometry()
         self._save_settings()
         if self.db_mgr:
