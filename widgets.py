@@ -216,6 +216,7 @@ class SplitFormLoadThread(QThread):
     def run(self):
         """Выполняет чтение сплит-формы."""
         def progress_fn(processed, total):
+            """Колбэк прогресса для read_split_form; False прерывает чтение."""
             if self._cancelled:
                 return False
             self.progress.emit(processed, total)

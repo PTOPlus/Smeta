@@ -33,9 +33,11 @@ class SettingsMixin:
     # ------------------------------------------------------------------
 
     def _column_widths_path(self):
+        """Путь к файлу ширин колонок таблиц (попользовательский)."""
         return os.path.join(self.db_folder, f"column_widths_{_user_suffix()}.json")
 
     def _window_geometry_path(self):
+        """Путь к файлу геометрии окна (попользовательский)."""
         return os.path.join(self.db_folder, f"window_geometry_{_user_suffix()}.hex")
 
     def _migrate_local_files(self):
@@ -46,6 +48,7 @@ class SettingsMixin:
         ``column_widths.json`` и ``window_geometry.hex``.
         """
         def _migrate(old_name, new_path):
+            """Переименовывает общий файл в попользовательский, если он есть."""
             old_path = os.path.join(self.db_folder, old_name)
             if os.path.exists(old_path) and not os.path.exists(new_path):
                 try:
@@ -346,6 +349,7 @@ class SettingsMixin:
                 pass
 
     def show_settings(self):
+        """Открывает диалог «Настройки» и применяет изменённые значения."""
         dlg = SettingsDialog(self)
         dlg.set_values({
             'folder': self.db_folder,

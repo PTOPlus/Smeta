@@ -595,6 +595,7 @@ class DatabaseManager:
         просто не увидят это изменение до следующего обновления).
         """
         def _do():
+            """Инкремент meta.rev в одной транзакции (для повтора при блокировке)."""
             try:
                 self.conn.execute(
                     "INSERT INTO meta(key, value) VALUES('rev', '1') "
@@ -996,6 +997,7 @@ class DatabaseManager:
             self.conn.execute("PRAGMA foreign_keys=OFF")
 
         def _write():
+            """Тело транзакции: полная запись (force) либо дельта pending-операций."""
             if force:
                 self._write_all_tables()
             else:

@@ -335,6 +335,7 @@ def export_split_prices_to_excel(records, output_path: str,
         records = records.to_dict('records')
 
     def get(rec, key):
+        """Значение поля записи; отсутствующий ключ и NaN дают пустую строку."""
         try:
             value = rec[key]
         except (KeyError, IndexError, TypeError):

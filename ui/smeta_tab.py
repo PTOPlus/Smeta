@@ -270,4 +270,5 @@ class SmetaTabMixin:
             self.price2_label.setText("—")
 
     def _on_title_changed(self, text):
+        """Обновляет название сметы из поля заголовка (пустое — «Смета»)."""
         self.smeta_title = text.strip() if text else "Смета"

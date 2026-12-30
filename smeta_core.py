@@ -359,6 +359,7 @@ def rebuild_smeta(rows):
     node_mat_cost1 = node_mat_cost2 = 0.0
 
     def flush_node():
+        """Закрывает текущий узел: пишет «ИТОГО ПО УЗЛУ» и обнуляет накопители."""
         nonlocal node_work_name, node_work_cost1, node_work_cost2, node_mat_cost1, node_mat_cost2
         if node_work_name is not None:
             out.append(("", f"{TOTAL_PREFIX}{node_work_name}", "", "", "", "Сумма:",
@@ -568,6 +569,7 @@ def parse_exported_sheet(sheet_values):
                 break
 
     def _safe_str(val):
+        """Значение ячейки в строку: None и NaN дают пустую строку."""
         if val is None:
             return ""
         if isinstance(val, float) and math.isnan(val):
@@ -737,6 +739,7 @@ def parse_meta_sheet(sheet_values):
         return []
 
     def cell_text(val):
+        """Значение ячейки листа в строку: None и NaN дают пустую строку."""
         if val is None:
             return ""
         if isinstance(val, float) and math.isnan(val):
@@ -760,6 +763,7 @@ def parse_meta_sheet(sheet_values):
         return []
 
     def get(row, name):
+        """Значение колонки ``name`` в строке ``row`` (индекс — по col_map или META_COLS)."""
         idx = col_map.get(name)
         if idx is None:
             idx = META_COLS.index(name) if name in META_COLS else None
@@ -895,6 +899,7 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
     seen_mat1, seen_mat2 = {}, {}
 
     def price_cell(seen_dict, key, row_idx, col_idx, value, fmt):
+        """Пишет цену: первое вхождение — значением, повтор — ссылкой на него."""
         if key not in seen_dict:
             seen_dict[key] = (row_idx, col_idx)
             ws.write(row_idx, col_idx, value, fmt)
@@ -1087,6 +1092,7 @@ def export_smeta_to_excel(rows, output_path, title="", meta_rows=None,
     sum_mats2 = round(sum(matonly_vals2), 2)
 
     def _ratio(a, b):
+        """Кэшированное значение соотношения В2/В1: 0 при нулевом знаменателе."""
         return 0 if a == 0 else round(b / a, 3)
 
     ws.write(row_works, 1, "в т.ч.: - работы:", f_sub_lbl)
